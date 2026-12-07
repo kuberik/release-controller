@@ -63,7 +63,7 @@ set `spec.releaseSourceRef` on each Rollout yourself.
 ## Install
 
 ```sh
-bin/kustomize build config/default | kubectl apply -f -     # CRDs, RBAC, Deployment (namespace release-controller-system)
+bin/kustomize build config/default | kubectl apply -f -     # CRDs, RBAC, Deployment (namespace kuberik-system, next to the rollout-controller)
 ```
 
 Optional, where the rest of kuberik is installed: bind the `release-controller-reader`
