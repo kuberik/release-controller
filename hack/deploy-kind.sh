@@ -34,4 +34,4 @@ echo "resolved manifests: $RESOLVED"
 [ "$BUILD_ONLY" = 1 ] && exit 0
 
 kubectl --context "$CONTEXT" apply -f "$RESOLVED"
-kubectl --context "$CONTEXT" -n kuberik-system rollout status deploy/release-controller-controller-manager
+kubectl --context "$CONTEXT" -n kuberik-system rollout status deploy/release-controller
