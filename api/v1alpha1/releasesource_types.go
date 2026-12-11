@@ -32,6 +32,10 @@ const (
 	SourceReachableCondition = "SourceReachable"
 	// SyncingCondition: the resolve budget was not yet drained.
 	SyncingCondition = "Syncing"
+	// RevisionFoundCondition: the newest release carries a revision (commit
+	// SHA). False (reason RevisionMissing) means GitHub deployments and waves
+	// skip it.
+	RevisionFoundCondition = "RevisionFound"
 )
 
 // ReleaseSourceSpec is a discriminated union: exactly one source member must
@@ -206,7 +210,7 @@ type ReleaseSourceStatus struct {
 	Cursor string `json:"cursor,omitempty"`
 	// +optional
 	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
-	// Conditions: Ready, SourceReachable, Syncing.
+	// Conditions: Ready, SourceReachable, Syncing, RevisionFound.
 	// +listType=map
 	// +listMapKey=type
 	// +optional

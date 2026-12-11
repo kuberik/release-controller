@@ -522,8 +522,13 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	st.BackfillComplete = res.BackfillComplete
 	if len(final) == 0 {
 		st.Newest, st.Artifact = nil, nil
+		meta.RemoveStatusCondition(&st.Conditions, kuberikcomv1alpha1.RevisionFoundCondition)
 	} else {
 		newest := final[len(final)-1] // highest sequence = newest under the policy
+		prevTag := ""
+		if st.Newest != nil {
+			prevTag = st.Newest.Tag
+		}
 		if st.Newest == nil || st.Newest.Tag != newest.Tag || st.Artifact == nil {
 			if ap, ok := src.(source.ArtifactProvider); ok {
 				if a, aerr := ap.Artifact(ctx, newest); aerr == nil && a != nil {
@@ -537,6 +542,7 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			ref.Revision = *newest.Revision
 		}
 		st.Newest = ref
+		r.setRevisionFound(&rs, st, newest, prevTag)
 	}
 	pending := leftover > 0 || res.Waiting
 	if !pending {
@@ -648,6 +654,29 @@ func (r *ReleaseSourceReconciler) apply(ctx context.Context, ns string, p slicer
 		}
 	}
 	return false, nil
+}
+
+// setRevisionFound records whether the newest release names its commit.
+// Without one, environment-controller posts no GitHub deployment for it and
+// waves skip it, so the condition and a Warning Event (once per newest tag)
+// say which tag and what to add. An unresolved newest release is left alone:
+// its metadata is not known yet.
+func (r *ReleaseSourceReconciler) setRevisionFound(rs *kuberikcomv1alpha1.ReleaseSource, st *kuberikcomv1alpha1.ReleaseSourceStatus, newest kuberikcomv1alpha1.Release, prevTag string) {
+	if newest.MetadataUnresolved {
+		return
+	}
+	cond := metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.RevisionFoundCondition, ObservedGeneration: rs.Generation}
+	if newest.Revision != nil {
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "Found", fmt.Sprintf("newest release %s has revision %s", newest.Tag, *newest.Revision)
+	} else {
+		cond.Status, cond.Reason = metav1.ConditionFalse, "RevisionMissing"
+		cond.Message = fmt.Sprintf("newest release %s has no org.opencontainers.image.revision, so GitHub deployments and waves skip it; "+
+			"set it to the commit SHA when building the image (an annotation, or a config label as docker/metadata-action sets)", newest.Tag)
+		if newest.Tag != prevTag {
+			r.event(rs, "Warning", "RevisionMissing", cond.Message)
+		}
+	}
+	meta.SetStatusCondition(&st.Conditions, cond)
 }
 
 func (r *ReleaseSourceReconciler) setReady(st *kuberikcomv1alpha1.ReleaseSourceStatus, gen int64, ok bool, reason, msg string) {
