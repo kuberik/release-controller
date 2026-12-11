@@ -92,11 +92,11 @@ type OCISource struct {
 	// +optional
 	SecretRef *corev1.LocalObjectReference `json:"secretRef,omitempty"`
 	// Provider selects how the controller logs in to the registry, as in a Flux
-	// OCIRepository: generic (default) uses secretRef or the imagePullSecrets of
-	// serviceAccountName; aws, azure or gcp get a short-lived registry token
-	// through the cloud's workload identity: of serviceAccountName when set,
-	// else of the controller itself. A cloud provider cannot be combined with
-	// secretRef.
+	// ImageRepository: generic (default) uses secretRef or the imagePullSecrets
+	// of serviceAccountName; aws, azure or gcp get a short-lived registry token
+	// through the cloud's workload identity only: of serviceAccountName when
+	// set, else of the controller itself. A cloud provider cannot be combined
+	// with secretRef.
 	// +kubebuilder:validation:Enum=generic;aws;azure;gcp
 	// +optional
 	Provider string `json:"provider,omitempty"`

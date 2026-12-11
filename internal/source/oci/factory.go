@@ -102,11 +102,11 @@ func resolveSpec(ctx context.Context, c client.Reader, ns, name string, spec *v1
 		provider, serviceAccountName = spec.Provider, spec.ServiceAccountName
 	}
 
-	// As in Flux: static credentials (secretRef, then the ServiceAccount's
-	// imagePullSecrets with the generic provider) first; a cloud provider
-	// only when there are none.
+	// As in Flux image-reflector-controller: a cloud provider logs in through
+	// the cloud only (secretRef and imagePullSecrets are not read); otherwise
+	// secretRef, then the ServiceAccount's imagePullSecrets.
 	var secrets []corev1.Secret
-	if secretName != "" {
+	if secretName != "" && !isCloudProvider(provider) {
 		var secret corev1.Secret
 		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: secretName}, &secret); err != nil {
 			return Config{}, fmt.Errorf("failed to get secret: %w", err)
@@ -122,7 +122,7 @@ func resolveSpec(ctx context.Context, c client.Reader, ns, name string, spec *v1
 	}
 	var kc authn.Keychain
 	var err error
-	if len(secrets) == 0 && isCloudProvider(provider) {
+	if isCloudProvider(provider) {
 		kc, err = newCloudKeychain(ctx, provider, cfg.Image, cfg.Insecure, ns, name, serviceAccountName)
 	} else {
 		kc, err = keychainFromSecrets(secrets)

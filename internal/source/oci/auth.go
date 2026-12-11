@@ -69,14 +69,18 @@ func newCloudKeychain(ctx context.Context, provider, image string, insecure bool
 		return nil, fmt.Errorf("invalid image %q: %w", image, err)
 	}
 	var authOpts []auth.Option
-	if serviceAccountName != "" {
-		if workloadIdentity.client == nil {
-			return nil, fmt.Errorf("serviceAccountName with provider %s needs workload identity, which this controller was started without", provider)
-		}
+	if serviceAccountName != "" && workloadIdentity.client == nil {
+		return nil, fmt.Errorf("serviceAccountName with provider %s needs workload identity, which this controller was started without", provider)
+	}
+	if workloadIdentity.client != nil {
+		// The namespace is passed even without serviceAccountName so that a
+		// --default-service-account lockdown applies, as in Flux.
 		authOpts = append(authOpts,
 			auth.WithClient(workloadIdentity.client),
-			auth.WithServiceAccountName(serviceAccountName),
 			auth.WithServiceAccountNamespace(namespace))
+		if serviceAccountName != "" {
+			authOpts = append(authOpts, auth.WithServiceAccountName(serviceAccountName))
+		}
 	}
 	if workloadIdentity.cache != nil {
 		authOpts = append(authOpts, auth.WithCache(*workloadIdentity.cache, cache.InvolvedObject{

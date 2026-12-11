@@ -118,10 +118,10 @@ func TestCloudProviderKeychain(t *testing.T) {
 		t.Fatal("aws + serviceAccountName must give a cloud keychain")
 	}
 
-	// A cloud provider with serviceAccountName does not read the
-	// ServiceAccount's imagePullSecrets (it does not exist in this client).
-	// Static credentials win over a provider, as in Flux (the CRD forbids
-	// secretRef with a cloud provider; an ImageRepository may still say both).
+	// A cloud provider logs in through the cloud only, as in Flux
+	// image-reflector-controller: a leftover secretRef on the ImageRepository
+	// is not read (the CRD forbids secretRef with a cloud provider on a
+	// ReleaseSource; an ImageRepository may still say both).
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "creds"},
 		Data: map[string][]byte{".dockerconfigjson": []byte(`{"auths":{"x":{"username":"u","password":"p"}}}`)}}
 	repo := &imagev1.ImageRepository{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "repo"},
@@ -131,8 +131,14 @@ func TestCloudProviderKeychain(t *testing.T) {
 			Policy: imagev1.ImagePolicyChoice{Alphabetical: &imagev1.AlphabeticalPolicy{}}}}
 	c2 := fake.NewClientBuilder().WithScheme(authScheme()).WithObjects(secret, repo, pol).Build()
 	byPolicy := ociSource(v1alpha1.OCISource{ImagePolicyRef: &corev1.LocalObjectReference{Name: "pol"}})
-	if _, ok := resolveKeychain(t, c2, byPolicy).(*dockerConfigKeychain); !ok {
-		t.Fatal("ImageRepository secretRef wins over its provider")
+	if _, ok := resolveKeychain(t, c2, byPolicy).(*cloudKeychain); !ok {
+		t.Fatal("ImageRepository provider wins over its secretRef")
+	}
+	if err := c2.Delete(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := resolveKeychain(t, c2, byPolicy).(*cloudKeychain); !ok {
+		t.Fatal("a missing leftover secret is not read with a cloud provider")
 	}
 
 	// The ImageRepository's provider and serviceAccountName are followed.

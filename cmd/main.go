@@ -25,6 +25,7 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"github.com/fluxcd/pkg/auth"
 	"github.com/fluxcd/pkg/cache"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -111,6 +112,10 @@ func main() {
 		"HTTPReleaseSource: comma-separated CIDRs of internal ranges feeds may live in. "+
 			"Private ranges are refused otherwise; loopback, link-local and cloud metadata addresses are never allowed.")
 	var tokenCacheSize int
+	var defaultServiceAccount string
+	flag.StringVar(&defaultServiceAccount, "default-service-account", "",
+		"Multi-tenant lockdown, as in Flux: a ReleaseSource with a cloud provider and no serviceAccountName logs in as "+
+			"this ServiceAccount of its own namespace instead of as the controller.")
 	flag.IntVar(&tokenCacheSize, "token-cache-max-size", 100,
 		"Registry tokens of cloud providers (provider on an OCIReleaseSource) kept until they expire. 0 disables the cache.")
 	opts.BindFlags(flag.CommandLine)
@@ -251,6 +256,9 @@ func main() {
 		}
 	}
 	oci.EnableWorkloadIdentity(authClient, tokens)
+	if defaultServiceAccount != "" {
+		auth.SetDefaultServiceAccount(defaultServiceAccount)
+	}
 
 	core := &controller.ReleaseSourceReconciler{
 		Client:    mgr.GetClient(),
