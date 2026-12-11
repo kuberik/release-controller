@@ -1,7 +1,6 @@
 package oci
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"time"
@@ -41,7 +40,7 @@ const (
 // It costs at most two registry reads (child manifest, config blob) and none
 // when the top level already has a revision and source. Read failures leave
 // md as it is.
-func (s *Source) fillFromImage(ctx context.Context, ref name.Reference, raw []byte, opts []crane.Option, md *metadata) {
+func (s *Source) fillFromImage(ref name.Reference, raw []byte, opts []crane.Option, md *metadata) {
 	if md.Revision != nil && md.Source != nil {
 		return
 	}
@@ -76,7 +75,7 @@ func (s *Source) fillFromImage(ctx context.Context, ref name.Reference, raw []by
 	if err != nil {
 		return
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	var config struct {
 		Config struct {
 			Labels map[string]string `json:"Labels"`

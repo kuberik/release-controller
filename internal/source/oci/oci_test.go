@@ -618,13 +618,13 @@ func TestFingerprintCoversPolicyFilterAndExclusions(t *testing.T) {
 	if base != fp(Config{Policy: alpha}) {
 		t.Fatal("fingerprint must be stable")
 	}
-	for name, c := range map[string]Config{
+	for field, c := range map[string]Config{
 		"policy":  {Policy: &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{Order: "desc"}}},
 		"filter":  {Policy: alpha, FilterTags: &v1alpha1.TagFilter{Pattern: "^main-"}},
 		"exclude": {Policy: alpha, Exclude: []string{"-rc"}},
 	} {
 		if fp(c) == base {
-			t.Fatalf("a changed %s must change the fingerprint", name)
+			t.Fatalf("a changed %s must change the fingerprint", field)
 		}
 	}
 }

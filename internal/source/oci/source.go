@@ -179,7 +179,7 @@ func (s *Source) Resolve(ctx context.Context, ref source.Ref) (source.Release, e
 	}
 	md, err := parseManifest(manifest, imageRef)
 	if err == nil {
-		s.fillFromImage(ctx, parsed, manifest, opts, &md)
+		s.fillFromImage(parsed, manifest, opts, &md)
 	}
 	if err != nil {
 		var be *boundsError
@@ -292,7 +292,7 @@ func (s *Source) Artifact(ctx context.Context, newest source.Release) (*v1alpha1
 	if err != nil {
 		return nil, err
 	}
-	s.fillFromImage(ctx, parsed, manifest, append(s.opts(), crane.WithContext(ctx)), &md)
+	s.fillFromImage(parsed, manifest, append(s.opts(), crane.WithContext(ctx)), &md)
 	am = &v1alpha1.ArtifactMetadata{}
 	if md.ArtifactType != nil {
 		am.Type = *md.ArtifactType
