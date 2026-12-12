@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
@@ -49,6 +51,49 @@ func (n notModifiedSource) Discover(ctx context.Context, cursor string) (source.
 	res, err := n.fakeSource.Discover(ctx, cursor)
 	res.Cursor, res.NotModified = "c1", false
 	return res, err
+}
+
+// countingSource counts the full fetches (Discover without a cursor).
+type countingSource struct {
+	*fakeSource
+	full int
+}
+
+func (c *countingSource) Discover(ctx context.Context, cursor string) (source.DiscoverResult, error) {
+	if cursor == "c1" {
+		return source.DiscoverResult{NotModified: true, Cursor: cursor}, nil
+	}
+	c.full++
+	res, err := c.fakeSource.Discover(ctx, cursor)
+	res.Cursor, res.NotModified = "c1", false
+	return res, err
+}
+
+// busySource has no fetch slot.
+type busySource struct{ *fakeSource }
+
+func (busySource) Discover(context.Context, string) (source.DiscoverResult, error) {
+	return source.DiscoverResult{}, source.ErrBusy
+}
+
+// forbiddenRollouts fails every list of Rollouts as an RBAC denial would.
+type forbiddenRollouts struct{ client.Client }
+
+func (f forbiddenRollouts) List(ctx context.Context, l client.ObjectList, opts ...client.ListOption) error {
+	if u, ok := l.(*unstructured.UnstructuredList); ok && u.GetKind() == "RolloutList" {
+		return errors.NewForbidden(schema.GroupResource{Group: "kuberik.com", Resource: "rollouts"}, "", fmt.Errorf("denied"))
+	}
+	return f.Client.List(ctx, l, opts...)
+}
+
+func rolloutHistory(name, ns string, ref map[string]any, tags ...string) *unstructured.Unstructured {
+	u := rollout(name, ns, ref, "")
+	var hist []any
+	for _, t := range tags {
+		hist = append(hist, map[string]any{"version": map[string]any{"tag": t}})
+	}
+	u.Object["status"] = map[string]any{"history": hist}
+	return u
 }
 
 func rollout(name, ns string, ref map[string]any, tag string) *unstructured.Unstructured {
@@ -201,6 +246,97 @@ var _ = Describe("Tags that Rollouts run", func() {
 		sync()
 		Expect(catalogueTags()).To(ContainElement(fakeTag(4)))
 		Expect(catalogueTags()).To(HaveLen(2))
+	})
+
+	It("a deployed tag the feed never lists does not defeat 304s", func() {
+		create()
+		cs := &countingSource{fakeSource: fake}
+		src = cs
+		fake.addN(0, 12)
+		sync()
+		Expect(cs.full).To(Equal(1))
+		runs(map[string]any{"name": name}, "ghost-tag") // in no listing
+		for i := 0; i < 4; i++ {
+			clock = clock.Add(time.Minute)
+			sync()
+		}
+		Expect(cs.full).To(Equal(2), "one extra full fetch for the new set of missing tags, then conditional requests again")
+		// a different missing tag is a new set: one more
+		Expect(k8sClient.DeleteAllOf(ctx, newRolloutObject(), client.InNamespace(ns))).To(Succeed())
+		runs(map[string]any{"name": name}, "another-ghost")
+		for i := 0; i < 3; i++ {
+			clock = clock.Add(time.Minute)
+			sync()
+		}
+		Expect(cs.full).To(Equal(3))
+	})
+
+	It("a busy source requeues shortly and writes nothing", func() {
+		create()
+		src = busySource{fake}
+		res, err := ociR.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: ns}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">=", 4*time.Second))
+		Expect(res.RequeueAfter).To(BeNumerically("<=", 7*time.Second))
+		st := getOCIStatus(ctx, name)
+		Expect(st.Conditions).To(BeEmpty())
+		Expect(catalogueTags()).To(BeEmpty())
+	})
+
+	It("the rollback target (history[1]) is admitted and protected too", func() {
+		clock = baseTime.Add(time.Hour)
+		create()
+		fake.addN(0, 6) // slices of 2: [5,4] [3,2] [1,0]
+		sync()
+		clock = baseTime.Add(30 * 24 * time.Hour)
+		fake.add(6)
+		Expect(k8sClient.Create(ctx, rolloutHistory("app-"+name, ns, map[string]any{"name": name}, fakeTag(5), fakeTag(0)))).To(Succeed())
+		sync()
+		Expect(catalogueTags()).To(ContainElement(fakeTag(0)), "history[1] holds its slice")
+
+		// and a rebuild admits it although it is outside the window
+		fake.fp = "new" // identity change: rebuild
+		sync()
+		Expect(catalogueTags()).To(ContainElements(fakeTag(0), fakeTag(5), fakeTag(6)))
+	})
+
+	Describe("reading Rollouts", func() {
+		It("a Forbidden list protects nothing, warns once and the source keeps syncing", func() {
+			rec := record.NewFakeRecorder(50)
+			core.Recorder = rec
+			core.Client = forbiddenRollouts{k8sClient}
+			create()
+			fake.addN(0, 6)
+			sync()
+			sync()
+			Expect(catalogueTags()).NotTo(BeEmpty())
+			st := getOCIStatus(ctx, name)
+			Expect(st.Count).To(BeNumerically(">", 0))
+			var events []string
+			for len(rec.Events) > 0 {
+				events = append(events, <-rec.Events)
+			}
+			n := 0
+			for _, e := range events {
+				if strings.Contains(e, "RolloutsUnreadable") {
+					n++
+				}
+			}
+			Expect(n).To(Equal(1))
+		})
+
+		It("a manager-wired controller reads no Rollouts until the watch is up", func() {
+			create()
+			fake.addN(0, 12)
+			runs(map[string]any{"name": name}, fakeTag(3))
+			core.rolloutsGated = true // not served yet
+			sync()
+			Expect(catalogueTags()).NotTo(ContainElement(fakeTag(3)))
+			core.rolloutsServed.Store(true)
+			fake.fp = "x" // rebuild
+			sync()
+			Expect(catalogueTags()).To(ContainElement(fakeTag(3)))
+		})
 	})
 
 	Describe("retention", func() {

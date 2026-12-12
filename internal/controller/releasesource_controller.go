@@ -18,10 +18,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -36,8 +38,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -56,6 +58,7 @@ const (
 	defaultInterval    = time.Minute
 	defaultResolves    = 50
 	syncingRequeue     = time.Second
+	busyRequeue        = 5 * time.Second
 )
 
 // ReleaseSourceReconciler reconciles a ReleaseSource object
@@ -88,6 +91,12 @@ type ReleaseSourceReconciler struct {
 	// backoff, the backfill walk position, the last TagsSkipped count). Losing
 	// it on restart costs a few requests or one repeated Event, never
 	// correctness: admission is decided from the catalogue and the listing.
+	// rolloutsGated is set when the Rollout watch is wired by a manager: reads
+	// of Rollouts then wait for rolloutsServed (the watch is up). Unset (tests,
+	// direct use), Rollouts are read whenever they can be listed.
+	rolloutsGated  bool
+	rolloutsServed atomic.Bool
+
 	memMu sync.Mutex
 	mem   map[types.UID]*sourceMem
 }
@@ -116,6 +125,11 @@ type sourceMem struct {
 	legacyLoaded bool
 	// emptyReported: the ReleasesEmpty Warning fired for the current empty result.
 	emptyReported bool
+	// rolloutsWarned: the Warning for unreadable Rollouts fired.
+	rolloutsWarned bool
+	// fullFetchFor is the set of missing deployed tags a full fetch was already
+	// made for, so a tag the feed never lists does not defeat 304s.
+	fullFetchFor string
 }
 
 const (
@@ -333,6 +347,9 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 			continue
 		}
 		dres, derr := src.Discover(ctx, "")
+		if errors.Is(derr, source.ErrBusy) {
+			return ctrl.Result{RequeueAfter: jitter(busyRequeue)}, nil
+		}
 		if derr != nil {
 			if mem.blockedID != id {
 				mem.blockedID = id
@@ -389,7 +406,7 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 	catalogue := slicer.Merge(existing)
 	// Tags that Rollouts run: admitted by a (re)build even outside retention,
 	// and never dropped by retention.
-	required, rerr := r.deployedTags(ctx, rs)
+	required, rerr := r.deployedTags(ctx, rs, mem)
 	if rerr != nil {
 		return ctrl.Result{}, rerr
 	}
@@ -421,15 +438,27 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 		}
 		var derr error
 		dres, derr = src.Discover(ctx, cursor)
+		if errors.Is(derr, source.ErrBusy) {
+			return ctrl.Result{RequeueAfter: jitter(busyRequeue)}, nil
+		}
 		if derr != nil {
 			log.Info("discover failed", "error", derr.Error())
 			return r.unreachable(ctx, rs, st, now, interval, len(existing) > 0, derr)
 		}
 	}
-	if dres.NotModified && missingRequired > 0 {
+	if missingRequired == 0 {
+		mem.fullFetchFor = ""
+	}
+	if dres.NotModified && missingRequired > 0 && (!st.BackfillComplete || mem.fullFetchFor != missingKey(required, inCatalogue)) {
 		// A Rollout runs a tag the catalogue lacks: the 304 has no listing to
-		// look for it in, so fetch in full.
+		// look for it in, so fetch in full while the backfill is incomplete, and
+		// once per set of missing tags after that (a tag the feed never lists
+		// must not defeat conditional requests).
+		mem.fullFetchFor = missingKey(required, inCatalogue)
 		full, derr := src.Discover(ctx, "")
+		if errors.Is(derr, source.ErrBusy) {
+			return ctrl.Result{RequeueAfter: jitter(busyRequeue)}, nil
+		}
 		if derr != nil {
 			return r.unreachable(ctx, rs, st, now, interval, len(existing) > 0, derr)
 		}
@@ -938,8 +967,8 @@ func (r *ReleaseSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 //
 // watchRolloutsFor, when not empty, also watches Rollouts and maps each to the
 // source of that kind it names, so a newly deployed tag is protected from
-// retention at once. The watch is skipped when the Rollout CRD is not
-// installed (a restart picks it up once it is).
+// retention at once. The watch starts once listing Rollouts works, which may be
+// later than the manager (the Rollout CRD installed afterwards, RBAC fixed).
 func (r *ReleaseSourceReconciler) setupKind(mgr ctrl.Manager, forObj client.Object, name string, rec reconcile.Reconciler, watchRolloutsFor string) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("release-controller") //nolint:staticcheck // SA1019: Recorder is a record.EventRecorder; moving to the events.k8s.io API also changes the RBAC the chart grants
@@ -959,12 +988,17 @@ func (r *ReleaseSourceReconciler) setupKind(mgr ctrl.Manager, forObj client.Obje
 		Owns(&kuberikcomv1alpha1.ReleaseSlice{}, builder.WithPredicates(deleteOnly)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: conc}).
 		Named(name)
-	if watchRolloutsFor != "" {
-		if _, err := mgr.GetRESTMapper().RESTMapping(rolloutGVK.GroupKind(), rolloutGVK.Version); err == nil {
-			b = b.Watches(newRolloutObject(), handler.EnqueueRequestsFromMapFunc(rolloutRequests(watchRolloutsFor)), builder.WithPredicates(rolloutPredicate()))
-		}
+	c, err := b.Build(rec)
+	if err != nil {
+		return err
 	}
-	return b.Complete(rec)
+	if watchRolloutsFor != "" {
+		r.rolloutsGated = true
+		return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+			return r.watchRolloutsWhenReadable(ctx, mgr, c, watchRolloutsFor)
+		}))
+	}
+	return nil
 }
 
 // sourceChangedPredicate lets spec (generation) and annotation changes of a
