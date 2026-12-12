@@ -49,7 +49,7 @@ large, no longer fits the expression) keeps the last catalogue (`Ready=True`, re
 `Stale`, the real reason in the message) for 3 x interval; an expression that does not
 compile is `Ready=False`, `ConfigInvalid`.
 
-Addresses are checked when the connection is made, on every redirect (with `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY` set, the proxy is used and the target host is resolved and checked before each request and redirect instead; the proxy does its own DNS, so a host whose DNS answer changes between our lookup and the proxy's is not covered): loopback,
+Addresses are checked when the connection is made, on every redirect (with `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY` set, the proxy is used and the target host is resolved and checked before each request and redirect instead). **Through a proxy the address rules are best-effort**: the proxy does its own DNS, so a host whose DNS answer changes between our lookup and the proxy's is not covered, and the proxy must enforce its own egress policy: loopback,
 link-local, cloud metadata, RFC 1918, CGNAT, ULA, NAT64, multicast and broadcast are
 refused. `--http-allowed-cidrs` opens internal ranges, never loopback, link-local or
 the metadata addresses. `Authorization` is dropped on a redirect to another host and a
@@ -120,7 +120,21 @@ bin/kustomize build config/readers | kubectl apply -f -
 RBAC: the controller has full access to `releasesources`, `ocireleasesources`,
 `httpreleasesources` (and their `/status`) and `releaseslices`, read on secrets, ImagePolicies and ImageRepositories, events and
 leases. `release-controller-reader` (get/list/watch on both kinds) is aggregated into
-`view`; `release-controller-source-editor` is aggregated into `edit`.
+`view`; `release-controller-source-editor` (OCIReleaseSource and the deprecated ReleaseSource) is aggregated into `edit`.
+
+`HTTPReleaseSource` is deliberately **not** in `edit`: it makes the controller fetch a URL of the author's choosing. Viewing is aggregated into `view`; writing is the ClusterRole `release-controller-http-source-editor`, which an admin binds where it is wanted:
+
+```sh
+kubectl -n platform create rolebinding eks-feeds \
+  --clusterrole=release-controller-http-source-editor --user=alice
+```
+
+The controller also needs `get`, `list` and `watch` on `rollouts.kuberik.com` (to keep the tags Rollouts run, `status.history[0]` and `[1]`, in the catalogue). Without it, or without the Rollout CRD, sources keep syncing without that protection and a `RolloutsUnreadable` Warning Event says so once; the Rollout watch starts as soon as Rollouts can be listed.
+
+## Upgrading
+
+- **Metrics label.** The `kind` label of `release_controller_releases`, `release_controller_slices`, `release_controller_resolve_errors_total` and `release_controller_sync_duration_seconds` used to be `oci`; it is now the Kubernetes kind (`ReleaseSource`, `OCIReleaseSource`, `HTTPReleaseSource`). Update dashboards and alerts that select `kind="oci"`.
+- **Names.** `OCIReleaseSource` and `HTTPReleaseSource` names are limited to 63 characters (the name is the value of the `kuberik.com/release-source` label); the deprecated `ReleaseSource` keeps its limit.
 
 ## Manual upgrade step
 

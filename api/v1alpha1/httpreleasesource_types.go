@@ -83,7 +83,7 @@ type HTTPReleaseSourceSpec struct {
 // +kubebuilder:printcolumn:name="Count",type=integer,JSONPath=`.status.count`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 229",message="name must be at most 229 characters so slice names fit 253"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="name must be at most 63 characters: it is the value of the kuberik.com/release-source label on every slice"
 
 // HTTPReleaseSource builds a release catalogue from a JSON document.
 type HTTPReleaseSource struct {

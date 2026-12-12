@@ -323,8 +323,9 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: name must be at most 229 characters so slice names fit 253
-          rule: self.metadata.name.size() <= 229
+        - message: 'name must be at most 63 characters: it is the value of the kuberik.com/release-source
+            label on every slice'
+          rule: self.metadata.name.size() <= 63
     served: true
     storage: true
     subresources:

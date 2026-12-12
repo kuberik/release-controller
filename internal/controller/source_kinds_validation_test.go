@@ -102,7 +102,7 @@ policy: {semver: {range: ">=1.0.0"}}
 		Expect(spec["retention"]).To(Equal(map[string]any{"days": int64(7), "minCount": int64(30)}))
 	})
 
-	It("limits the name to 229 characters (slice names fit 253)", func() {
+	It("limits the name to 63 characters (the kuberik.com/release-source label value)", func() {
 		long := func(kind, spec string, size int) error {
 			var m map[string]any
 			Expect(yaml.Unmarshal([]byte(spec), &m)).To(Succeed())
@@ -117,11 +117,13 @@ policy: {semver: {range: ">=1.0.0"}}
 			}
 			return err
 		}
-		Expect(long("HTTPReleaseSource", httpOK, 229)).To(Succeed())
-		Expect(long("HTTPReleaseSource", httpOK, 230)).NotTo(Succeed())
+		Expect(long("HTTPReleaseSource", httpOK, 63)).To(Succeed())
+		err := long("HTTPReleaseSource", httpOK, 64)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("name must be at most 63 characters"))
 		oci := "image: example.com/app\npolicy: {alphabetical: {}}\n"
-		Expect(long("OCIReleaseSource", oci, 228)).To(Succeed())
-		Expect(long("OCIReleaseSource", oci, 230)).NotTo(Succeed())
+		Expect(long("OCIReleaseSource", oci, 62)).To(Succeed())
+		Expect(long("OCIReleaseSource", oci, 64)).NotTo(Succeed())
 	})
 
 	DescribeTable("OCIReleaseSource",
