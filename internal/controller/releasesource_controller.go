@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -386,6 +387,22 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 
 	mem.blockedID = ""
 	catalogue := slicer.Merge(existing)
+	// Tags that Rollouts run: admitted by a (re)build even outside retention,
+	// and never dropped by retention.
+	required, rerr := r.deployedTags(ctx, rs)
+	if rerr != nil {
+		return ctrl.Result{}, rerr
+	}
+	missingRequired := 0
+	inCatalogue := make(map[string]bool, len(catalogue))
+	for _, c := range catalogue {
+		inCatalogue[c.Tag] = true
+	}
+	for tag := range required {
+		if !inCatalogue[tag] {
+			missingRequired++
+		}
+	}
 	repairable := 0
 	for _, c := range catalogue {
 		if c.MetadataUnresolved && !rejectedTag(c) {
@@ -408,6 +425,15 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 			log.Info("discover failed", "error", derr.Error())
 			return r.unreachable(ctx, rs, st, now, interval, len(existing) > 0, derr)
 		}
+	}
+	if dres.NotModified && missingRequired > 0 {
+		// A Rollout runs a tag the catalogue lacks: the 304 has no listing to
+		// look for it in, so fetch in full.
+		full, derr := src.Discover(ctx, "")
+		if derr != nil {
+			return r.unreachable(ctx, rs, st, now, interval, len(existing) > 0, derr)
+		}
+		dres = full
 	}
 	if ts, ok := src.(source.TagSkipper); ok {
 		n := ts.SkippedLongTags()
@@ -531,6 +557,7 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 		Now:              now,
 		WalkAfter:        walkAfter,
 		CarriedFirstSeen: mem.carry,
+		Required:         required,
 		Held:             func(tag string) bool { return mem.held(tag, now) },
 		Attempts:         func(tag string) int { return mem.backoff[tag].attempts },
 	})
@@ -568,6 +595,7 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 		MinCount:      int(minCount),
 		MaxPerSlice:   r.MaxReleasesPerSlice,
 		MaxBytes:      r.MaxSliceBytes,
+		Protected:     required,
 	}
 	plan := slicer.Compute(slicer.Input{Existing: existing, New: res.Admitted, Repairs: repairs}, cfg)
 	for _, tag := range plan.RepairsRejected {
@@ -902,12 +930,17 @@ func (r *ReleaseSourceReconciler) unreachable(ctx context.Context, rs kuberikcom
 // watched for deletion only: a deleted slice must be re-filled, while our own
 // creates and updates must not trigger a registry listing.
 func (r *ReleaseSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return r.setupKind(mgr, &kuberikcomv1alpha1.ReleaseSource{}, "releasesource", r)
+	return r.setupKind(mgr, &kuberikcomv1alpha1.ReleaseSource{}, "releasesource", r, "")
 }
 
 // setupKind registers one controller for a source kind on the manager. Each
 // kind has its own controller and workers.
-func (r *ReleaseSourceReconciler) setupKind(mgr ctrl.Manager, forObj client.Object, name string, rec reconcile.Reconciler) error {
+//
+// watchRolloutsFor, when not empty, also watches Rollouts and maps each to the
+// source of that kind it names, so a newly deployed tag is protected from
+// retention at once. The watch is skipped when the Rollout CRD is not
+// installed (a restart picks it up once it is).
+func (r *ReleaseSourceReconciler) setupKind(mgr ctrl.Manager, forObj client.Object, name string, rec reconcile.Reconciler, watchRolloutsFor string) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("release-controller") //nolint:staticcheck // SA1019: Recorder is a record.EventRecorder; moving to the events.k8s.io API also changes the RBAC the chart grants
 	}
@@ -921,12 +954,17 @@ func (r *ReleaseSourceReconciler) setupKind(mgr ctrl.Manager, forObj client.Obje
 	if conc <= 0 {
 		conc = 1
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(forObj, builder.WithPredicates(sourceChangedPredicate())).
 		Owns(&kuberikcomv1alpha1.ReleaseSlice{}, builder.WithPredicates(deleteOnly)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: conc}).
-		Named(name).
-		Complete(rec)
+		Named(name)
+	if watchRolloutsFor != "" {
+		if _, err := mgr.GetRESTMapper().RESTMapping(rolloutGVK.GroupKind(), rolloutGVK.Version); err == nil {
+			b = b.Watches(newRolloutObject(), handler.EnqueueRequestsFromMapFunc(rolloutRequests(watchRolloutsFor)), builder.WithPredicates(rolloutPredicate()))
+		}
+	}
+	return b.Complete(rec)
 }
 
 // sourceChangedPredicate lets spec (generation) and annotation changes of a

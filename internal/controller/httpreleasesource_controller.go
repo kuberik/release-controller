@@ -74,5 +74,5 @@ func (r *HTTPReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 // SetupWithManager registers the controller.
 func (r *HTTPReleaseSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return r.Core.setupKind(mgr, &kuberikcomv1alpha1.HTTPReleaseSource{}, "httpreleasesource", r)
+	return r.Core.setupKind(mgr, &kuberikcomv1alpha1.HTTPReleaseSource{}, "httpreleasesource", r, kuberikcomv1alpha1.KindHTTPReleaseSource)
 }

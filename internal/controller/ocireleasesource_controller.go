@@ -68,5 +68,5 @@ func (r *OCIReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 // SetupWithManager registers the controller.
 func (r *OCIReleaseSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return r.Core.setupKind(mgr, &kuberikcomv1alpha1.OCIReleaseSource{}, "ocireleasesource", r)
+	return r.Core.setupKind(mgr, &kuberikcomv1alpha1.OCIReleaseSource{}, "ocireleasesource", r, kuberikcomv1alpha1.KindOCIReleaseSource)
 }

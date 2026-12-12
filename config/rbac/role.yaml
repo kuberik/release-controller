@@ -61,3 +61,11 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - kuberik.com
+  resources:
+  - rollouts
+  verbs:
+  - get
+  - list
+  - watch

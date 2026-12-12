@@ -62,6 +62,9 @@ type Config struct {
 	MaxPerSlice int
 	// MaxBytes seals once the encoded slice object reaches this size; 0 disables.
 	MaxBytes int64
+	// Protected are tags a Rollout runs: a slice holding one is never deleted
+	// by retention.
+	Protected map[string]bool
 	// HardMaxBytes is the encoded size a repair may never exceed (default 1 MiB,
 	// well under etcd's 1.5 MiB request limit).
 	HardMaxBytes int64
@@ -391,6 +394,16 @@ func Compute(in Input, cfg Config) Plan {
 			// of incremental admission (a catalogue maximum that vanished
 			// would re-admit everything above the next one).
 			if !s.Sealed || holdsNewest(s) || total-len(s.Releases) < cfg.MinCount {
+				break
+			}
+			protected := false
+			for _, r := range s.Releases {
+				if cfg.Protected[r.Tag] {
+					protected = true
+					break
+				}
+			}
+			if protected {
 				break
 			}
 			expired := true
