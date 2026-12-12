@@ -17,7 +17,10 @@ import (
 // Kind is the registration key of this source.
 const Kind = "oci"
 
-func init() { source.Register(Kind, Factory) }
+func init() {
+	source.Register(Kind, Factory)
+	source.RegisterObject(v1alpha1.KindOCIReleaseSource, ObjectFactory)
+}
 
 // AddToScheme registers the Flux image.toolkit.fluxcd.io types the factory
 // reads (ImagePolicy, ImageRepository). Call it on the manager's scheme.
@@ -34,13 +37,32 @@ func Factory(ctx context.Context, c client.Reader, rs *v1alpha1.ReleaseSource) (
 	return New(cfg)
 }
 
+// ObjectFactory builds the OCI source for an OCIReleaseSource (or the
+// deprecated ReleaseSource): the spec is the same, lifted one level.
+func ObjectFactory(ctx context.Context, c client.Reader, obj v1alpha1.ReleaseSourceObject) (source.Source, error) {
+	var spec *v1alpha1.OCISource
+	switch o := obj.(type) {
+	case *v1alpha1.OCIReleaseSource:
+		spec = o.Spec.OCISource()
+	case *v1alpha1.ReleaseSource:
+		spec = o.Spec.OCI
+	}
+	cfg, err := resolveSpec(ctx, c, obj.GetNamespace(), spec)
+	if err != nil {
+		return nil, err
+	}
+	return New(cfg)
+}
+
 // ResolveConfig turns spec.oci into a Config, following imagePolicyRef.
 func ResolveConfig(ctx context.Context, c client.Reader, rs *v1alpha1.ReleaseSource) (Config, error) {
-	spec := rs.Spec.OCI
+	return resolveSpec(ctx, c, rs.Namespace, rs.Spec.OCI)
+}
+
+func resolveSpec(ctx context.Context, c client.Reader, ns string, spec *v1alpha1.OCISource) (Config, error) {
 	if spec == nil {
 		return Config{}, errors.New("oci: spec.oci is not set")
 	}
-	ns := rs.Namespace
 	var cfg Config
 	var secretName string
 
