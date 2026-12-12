@@ -53,6 +53,13 @@ type Release struct {
 	CreatedObserved bool `json:"createdObserved,omitempty"`
 	// FirstSeen is when this catalogue first admitted the release.
 	FirstSeen metav1.Time `json:"firstSeen"`
+	// Preexisting is true for releases admitted by the ReleaseSource's
+	// initial build (the starting release and the backfill walk below it),
+	// before status.initialBuildDone was set. Their age is trusted from
+	// created; every other release is no older than firstSeen. Carried over
+	// unchanged when the catalogue is rebuilt after an identity change.
+	// +optional
+	Preexisting bool `json:"preexisting,omitempty"`
 	// Requires: keys <= 64, values <= 256 (same as VersionInfo.Requires).
 	// +kubebuilder:validation:MaxProperties=32
 	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) <= 64 && size(self[k]) <= 256)",message="requires keys must be at most 64 and values at most 256 characters"

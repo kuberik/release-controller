@@ -454,3 +454,82 @@ func TestBackfillRunMinKeepsTheOldestCreation(t *testing.T) {
 		t.Fatalf("admitted %v, want %v (t028 was created after t030, so it is a backport)", got, want)
 	}
 }
+
+func preexisting(rels []v1alpha1.Release) (out []string) {
+	for _, r := range rels {
+		if r.Preexisting {
+			out = append(out, r.Tag)
+		}
+	}
+	sort.Strings(out)
+	return
+}
+
+func TestInitialBuildMarksStartAndBackfillNotIncremental(t *testing.T) {
+	r := newReg(10)
+	now := day0.Add(20 * 24 * time.Hour)
+	// The initial build, in two syncs (budget 6): the start and the walk below.
+	st := State{InitialBuild: true}
+	res := Admit(st, r.refs(), r.cfg(now, 0, 3, 6))
+	st = apply(st, res)
+	res = Admit(st, r.refs(), r.cfg(now, 0, 3, 6))
+	st = apply(st, res)
+	if !st.BackfillComplete || len(st.Catalogue) != 10 || len(preexisting(st.Catalogue)) != 10 {
+		t.Fatalf("complete=%v preexisting=%v", st.BackfillComplete, preexisting(st.Catalogue))
+	}
+	// A tag published while the build is still going is above the maximum: never preexisting.
+	r2 := newReg(10)
+	st = State{InitialBuild: true}
+	st = apply(st, Admit(st, r2.refs(), r2.cfg(now, 0, 3, 4))) // t010..t007
+	r2.created[tag(11)] = now
+	res = Admit(st, r2.refs(), r2.cfg(now, 0, 3, 50))
+	for _, a := range res.Admitted {
+		if a.Tag == tag(11) && a.Preexisting {
+			t.Fatalf("incremental %s marked preexisting", a.Tag)
+		}
+		if a.Tag != tag(11) && !a.Preexisting {
+			t.Fatalf("backfill %s not marked preexisting", a.Tag)
+		}
+	}
+}
+
+func TestPreexistingNeverOnceInitialBuildIsOver(t *testing.T) {
+	r := newReg(10)
+	now := day0.Add(20 * 24 * time.Hour)
+	// InitialBuild false: an empty catalogue (a rebuild, slices deleted by hand) admits nothing preexisting.
+	res := Admit(State{}, r.refs(), r.cfg(now, 0, 3, 0))
+	if len(res.Admitted) != 10 || len(preexisting(res.Admitted)) != 0 {
+		t.Fatalf("admitted %d, preexisting %v", len(res.Admitted), preexisting(res.Admitted))
+	}
+}
+
+func TestRebuildCarryKeepsValuesAndNewTagsStartNow(t *testing.T) {
+	r := newReg(6)
+	now := day0.Add(20 * 24 * time.Hour)
+	seen := day0.Add(48 * time.Hour)
+	carry := map[string]Carried{
+		tag(6): {FirstSeen: seen, Preexisting: true},
+		tag(5): {FirstSeen: seen.Add(time.Hour), Preexisting: false},
+	}
+	// InitialBuild is ignored while a carry-over exists.
+	res := Admit(State{InitialBuild: true, Carry: carry}, r.refs(), r.cfg(now, 0, 3, 0))
+	if len(res.Admitted) != 6 {
+		t.Fatalf("admitted %d", len(res.Admitted))
+	}
+	for _, a := range res.Admitted {
+		switch a.Tag {
+		case tag(6):
+			if !a.Preexisting || !a.FirstSeen.Time.Equal(seen) {
+				t.Fatalf("%s: %+v", a.Tag, a)
+			}
+		case tag(5):
+			if a.Preexisting || !a.FirstSeen.Time.Equal(seen.Add(time.Hour)) {
+				t.Fatalf("%s: %+v", a.Tag, a)
+			}
+		default: // a tag the old catalogue did not have: backdated created cannot open it
+			if a.Preexisting || !a.FirstSeen.Time.Equal(now) {
+				t.Fatalf("%s: %+v", a.Tag, a)
+			}
+		}
+	}
+}

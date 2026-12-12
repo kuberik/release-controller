@@ -199,6 +199,12 @@ type ReleaseSourceStatus struct {
 	// controller keeps walking older tags in policy-descending order.
 	// +optional
 	BackfillComplete bool `json:"backfillComplete,omitempty"`
+	// InitialBuildDone is set the first time BackfillComplete becomes true and
+	// never cleared (not by a rebuild, an empty catalogue or slices deleted by
+	// hand). While it is false, releases admitted by backfill are marked
+	// Release.Preexisting; once it is true none ever is.
+	// +optional
+	InitialBuildDone bool `json:"initialBuildDone,omitempty"`
 	// +optional
 	NextSliceIndex int32 `json:"nextSliceIndex,omitempty"`
 	// Artifact metadata of the newest release.

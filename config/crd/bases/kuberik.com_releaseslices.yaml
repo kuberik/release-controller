@@ -100,6 +100,14 @@ spec:
                     rule: self.all(k, size(k) <= 63 && size(self[k]) <= 256)
                 metadataUnresolved:
                   type: boolean
+                preexisting:
+                  description: |-
+                    Preexisting is true for releases admitted by the ReleaseSource's
+                    initial build (the starting release and the backfill walk below it),
+                    before status.initialBuildDone was set. Their age is trusted from
+                    created; every other release is no older than firstSeen. Carried over
+                    unchanged when the catalogue is rebuilt after an identity change.
+                  type: boolean
                 requires:
                   additionalProperties:
                     type: string

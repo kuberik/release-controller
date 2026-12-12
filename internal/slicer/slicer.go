@@ -74,7 +74,7 @@ type Input struct {
 	// admission order. Tags already present are ignored.
 	New []v1alpha1.Release
 	// Repairs are resolved releases for catalogue entries that were unresolved.
-	// Sequence and FirstSeen of the stored entry are kept. A repair carrying
+	// Sequence, FirstSeen and Preexisting of the stored entry are kept. A repair carrying
 	// RejectedKey in Metadata marks the entry rejected.
 	Repairs []v1alpha1.Release
 }
@@ -248,7 +248,7 @@ func Compute(in Input, cfg Config) Plan {
 			if old.Tag != rep.Tag {
 				continue
 			}
-			rep.FirstSeen, rep.Sequence = old.FirstSeen, old.Sequence
+			rep.FirstSeen, rep.Sequence, rep.Preexisting = old.FirstSeen, old.Sequence, old.Preexisting
 			if rep.Created.IsZero() {
 				rep.Created, rep.CreatedObserved = old.Created, old.CreatedObserved
 			}

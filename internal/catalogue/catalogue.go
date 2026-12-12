@@ -62,11 +62,29 @@ type Resolved struct {
 // ResolveFunc resolves one tag.
 type ResolveFunc func(ref source.Ref) Resolved
 
+// Carried is what a rebuild keeps of a release the old catalogue held.
+type Carried struct {
+	FirstSeen   time.Time
+	Preexisting bool
+}
+
 // State is the catalogue as the slices hold it.
 type State struct {
 	// Catalogue is every stored release sorted by sequence ascending.
 	Catalogue        []v1alpha1.Release
 	BackfillComplete bool
+	// InitialBuild is true while the source's initial build is running: the
+	// caller sets it only before status.initialBuildDone and only if the source
+	// has not already seen an empty listing (an empty repository whose first
+	// tag arrives later is a new release, not a preexisting one). Backfill
+	// admissions are then marked Preexisting. Incremental admissions (above the
+	// catalogue maximum) never are.
+	InitialBuild bool
+	// Carry is non-nil while the catalogue is rebuilt after an identity change.
+	// A tag in it keeps its FirstSeen and Preexisting; any other tag gets
+	// FirstSeen=Now and Preexisting=false, whatever InitialBuild says (a
+	// backdated tag that a widened filter now includes must not open at once).
+	Carry map[string]Carried
 }
 
 // Config carries everything the decision depends on.
@@ -215,6 +233,12 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 		res.Resolves++
 		rel := out.Release
 		rel.Tag = ref.Tag
+		rel.Preexisting = false
+		if c, ok := st.Carry[ref.Tag]; ok {
+			rel.FirstSeen, rel.Preexisting = metav1.NewTime(c.FirstSeen), c.Preexisting
+		} else if st.Carry != nil {
+			rel.FirstSeen = metav1.Time{}
+		}
 		if rel.FirstSeen.IsZero() {
 			rel.FirstSeen = metav1.NewTime(cfg.Now)
 		}
@@ -323,6 +347,9 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 			break
 		}
 		rel, rj := resolve(ref)
+		if st.Carry == nil && st.InitialBuild {
+			rel.Preexisting = true
+		}
 		if rel.MetadataUnresolved && rj == "" {
 			// Transient failure: without created the rule cannot be applied,
 			// and skipping would lose the tag's place. Hold the walk here (the
