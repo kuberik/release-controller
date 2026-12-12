@@ -97,6 +97,11 @@ var _ = Describe("Tags that Rollouts run", func() {
 		if err := k8sClient.Create(ctx, crd); err != nil {
 			Expect(errors.IsAlreadyExists(err)).To(BeTrue(), err.Error())
 		}
+		Eventually(func() error { // the CRD is served once established
+			l := &unstructured.UnstructuredList{}
+			l.SetGroupVersionKind(rolloutGVK.GroupVersion().WithKind("RolloutList"))
+			return k8sClient.List(ctx, l, client.InNamespace(ns))
+		}, 30*time.Second, 200*time.Millisecond).Should(Succeed())
 		seq++
 		name = fmt.Sprintf("dep-%d", seq)
 		fake = newFake()
