@@ -49,7 +49,7 @@ large, no longer fits the expression) keeps the last catalogue (`Ready=True`, re
 `Stale`, the real reason in the message) for 3 x interval; an expression that does not
 compile is `Ready=False`, `ConfigInvalid`.
 
-Addresses are checked when the connection is made, on every redirect: loopback,
+Addresses are checked when the connection is made, on every redirect (with `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY` set, the proxy is used and the target host is resolved and checked before each request and redirect instead; the proxy does its own DNS, so a host whose DNS answer changes between our lookup and the proxy's is not covered): loopback,
 link-local, cloud metadata, RFC 1918, CGNAT, ULA, NAT64, multicast and broadcast are
 refused. `--http-allowed-cidrs` opens internal ranges, never loopback, link-local or
 the metadata addresses. `Authorization` is dropped on a redirect to another host and a

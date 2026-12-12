@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"runtime/debug"
 	"strings"
@@ -108,7 +109,42 @@ func scrub(err error, urls ...*url.URL) string {
 	return msg
 }
 
-func (f *fetcher) httpClient(withCreds bool) (*http.Client, error) {
+// proxyFunc picks the proxy of a request: HTTPS_PROXY, HTTP_PROXY and NO_PROXY.
+// Tests replace it.
+var proxyFunc = http.ProxyFromEnvironment
+
+// lookupIP resolves a host for the address rules when a proxy is used. Tests
+// replace it.
+var lookupIP = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// checkTargetHost applies the address rules to the host a proxied request is
+// for. Without a proxy the dial-time check sees the address actually used; with
+// one, the connection goes to the proxy, so the target is resolved here and
+// refused if any of its addresses is in a refused range. Residual risk: the
+// proxy does its own DNS, so a host whose answer changes between this lookup and
+// the proxy's is not covered.
+func (f *fetcher) checkTargetHost(ctx context.Context, host string) error {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return addrCheck(a, f.lim.AllowedCIDRs)
+	}
+	addrs, err := lookupIP(ctx, host)
+	if err != nil {
+		return fmt.Errorf("resolving %s: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("resolving %s: no addresses", host)
+	}
+	for _, a := range addrs {
+		if err := addrCheck(a, f.lim.AllowedCIDRs); err != nil {
+			return fmt.Errorf("%s resolves to a refused address: %w", host, err)
+		}
+	}
+	return nil
+}
+
+func (f *fetcher) httpClient(withCreds bool, proxy *url.URL) (*http.Client, error) {
 	tcfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if withCreds {
 		if len(f.tlsCfg.CA) > 0 {
@@ -126,12 +162,18 @@ func (f *fetcher) httpClient(withCreds bool) (*http.Client, error) {
 			tcfg.Certificates = []tls.Certificate{c}
 		}
 	}
-	d := &net.Dialer{Timeout: dialTimeout, Control: dialControl(f.lim.AllowedCIDRs)}
+	d := &net.Dialer{Timeout: dialTimeout}
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if proxy != nil {
+		// The connection goes to the proxy (an in-cluster address is normal);
+		// the target host was checked by checkTargetHost instead.
+		proxyFn = http.ProxyURL(proxy)
+	} else {
+		d.Control = dialControl(f.lim.AllowedCIDRs)
+	}
 	return &http.Client{
 		Transport: &http.Transport{
-			// No proxy: the address rules apply to the host the feed names, not
-			// to a proxy in front of it.
-			Proxy:               nil,
+			Proxy:               proxyFn,
 			DialContext:         d.DialContext,
 			TLSClientConfig:     tcfg,
 			TLSHandshakeTimeout: tlsHandshakeTimeout,
@@ -156,13 +198,22 @@ func (f *fetcher) get(ctx context.Context, etag string) (fetched, error) {
 	u := f.url
 	for hop := 0; ; hop++ {
 		sameHost := strings.EqualFold(u.Host, first.Host)
-		client, err := f.httpClient(sameHost)
-		if err != nil {
-			return fetched{}, err
-		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return fetched{}, fmt.Errorf("GET %s: %s", redactURL(u), scrub(err, u))
+		}
+		proxy, perr := proxyFunc(req)
+		if perr != nil {
+			return fetched{}, fmt.Errorf("GET %s: proxy: %s", redactURL(u), scrub(perr, u))
+		}
+		if proxy != nil {
+			if err := f.checkTargetHost(ctx, u.Hostname()); err != nil {
+				return fetched{}, fmt.Errorf("GET %s: %s", redactURL(u), scrub(err, u))
+			}
+		}
+		client, err := f.httpClient(sameHost, proxy)
+		if err != nil {
+			return fetched{}, err
 		}
 		req.Header.Set("User-Agent", f.ua)
 		req.Header.Set("Accept", "application/json")

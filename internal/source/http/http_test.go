@@ -7,7 +7,9 @@ import (
 	nethttp "net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -621,5 +623,130 @@ func TestConcurrentFetchLimit(t *testing.T) {
 	wg.Wait()
 	if peak.Load() != 1 {
 		t.Fatalf("peak concurrent fetches = %d, want 1", peak.Load())
+	}
+}
+
+// withProxy routes every request through the given proxy URL and stubs DNS.
+func withProxy(t *testing.T, proxy string, dns map[string][]string) {
+	t.Helper()
+	oldP, oldL := proxyFunc, lookupIP
+	t.Cleanup(func() { proxyFunc, lookupIP = oldP, oldL })
+	pu, err := url.Parse(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyFunc = func(*nethttp.Request) (*url.URL, error) { return pu, nil }
+	lookupIP = func(_ context.Context, host string) ([]netip.Addr, error) {
+		var out []netip.Addr
+		for _, a := range dns[host] {
+			out = append(out, netip.MustParseAddr(a))
+		}
+		return out, nil
+	}
+}
+
+func TestProxyUsedAfterTargetCheck(t *testing.T) {
+	// the proxy listens on loopback: a private proxy address is normal and not
+	// subject to the rules (the real addrCheck is active)
+	var gotHost, gotURI atomic.Value
+	proxy := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		gotHost.Store(r.Host)
+		gotURI.Store(r.RequestURI)
+		_, _ = w.Write([]byte(`["a"]`))
+	}))
+	defer proxy.Close()
+	withProxy(t, proxy.URL, map[string][]string{"feed.example.com": {"93.184.216.34"}})
+	pol := &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}}
+	s, err := New(Config{URL: "http://feed.example.com/r.json?x=1", Insecure: true, Timeout: 5 * time.Second, Expression: `body.map(x, {"tag": x})`, Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Discover(context.Background(), "")
+	if err != nil || len(res.Refs) != 1 {
+		t.Fatalf("%v %v", res, err)
+	}
+	if gotHost.Load() != "feed.example.com" || gotURI.Load() != "http://feed.example.com/r.json?x=1" {
+		t.Fatalf("request did not go through the proxy: %v %v", gotHost.Load(), gotURI.Load())
+	}
+}
+
+func TestProxyRefusesPrivateTargets(t *testing.T) {
+	var hits atomic.Int32
+	proxy := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer proxy.Close()
+	withProxy(t, proxy.URL, map[string][]string{
+		"internal.example.com": {"8.8.8.8", "10.0.0.7"}, // one refused address is enough
+		"meta.example.com":     {"169.254.169.254"},
+		"mapped.example.com":   {"::ffff:10.1.1.1"},
+		"nowhere.example.com":  nil,
+	})
+	pol := &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}}
+	for _, host := range []string{"internal.example.com", "meta.example.com", "mapped.example.com", "10.2.3.4", "[::1]", "nowhere.example.com"} {
+		s, err := New(Config{URL: "http://" + host + "/r", Insecure: true, Timeout: 5 * time.Second, Expression: `body`, Policy: pol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Discover(context.Background(), ""); err == nil {
+			t.Errorf("%s: want a refusal", host)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the proxy saw %d requests for refused targets", hits.Load())
+	}
+	// an allowed CIDR opens the private range, never the metadata address
+	resetLimits(t, Limits{AllowedCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("169.254.0.0/16")}})
+	s, _ := New(Config{URL: "http://internal.example.com/r", Insecure: true, Timeout: 5 * time.Second, Expression: `body`, Policy: pol})
+	if _, err := s.Discover(context.Background(), ""); err != nil {
+		t.Fatalf("allowed range: %v", err)
+	}
+	s, _ = New(Config{URL: "http://meta.example.com/r", Insecure: true, Timeout: 5 * time.Second, Expression: `body`, Policy: pol})
+	if _, err := s.Discover(context.Background(), ""); err == nil {
+		t.Fatal("metadata must stay refused")
+	}
+}
+
+func TestProxyChecksEveryRedirect(t *testing.T) {
+	var seen []string
+	var mu sync.Mutex
+	proxy := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		mu.Lock()
+		seen = append(seen, r.Host)
+		mu.Unlock()
+		if r.Host == "feed.example.com" {
+			nethttp.Redirect(w, r, "http://internal.example.com/secret", nethttp.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer proxy.Close()
+	withProxy(t, proxy.URL, map[string][]string{"feed.example.com": {"93.184.216.34"}, "internal.example.com": {"10.9.9.9"}})
+	s, _ := New(Config{URL: "http://feed.example.com/r", Insecure: true, Timeout: 5 * time.Second, Expression: `body`, Policy: &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}}})
+	_, err := s.Discover(context.Background(), "")
+	if err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("redirect to a private host must be refused, got %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 {
+		t.Fatalf("the proxy must not see the redirect target: %v", seen)
+	}
+}
+
+func TestNoProxyKeepsTheDialCheck(t *testing.T) {
+	// the default picks the proxy from HTTPS_PROXY, HTTP_PROXY and NO_PROXY
+	if reflect.ValueOf(proxyFunc).Pointer() != reflect.ValueOf(nethttp.ProxyFromEnvironment).Pointer() {
+		t.Fatal("proxyFunc must default to http.ProxyFromEnvironment")
+	}
+	// without a proxy the real dial-time rule applies to loopback
+	oldP := proxyFunc
+	t.Cleanup(func() { proxyFunc = oldP })
+	proxyFunc = func(*nethttp.Request) (*url.URL, error) { return nil, nil }
+	srv := eksServer(t, nil, "")
+	_, err := newSource(t, srv.URL, eksExpr, semverPolicy).Discover(context.Background(), "")
+	if err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("want the dial-time refusal, got %v", err)
 	}
 }
