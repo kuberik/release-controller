@@ -590,6 +590,12 @@ func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv
 		Held:             func(tag string) bool { return mem.held(tag, now) },
 		Attempts:         func(tag string) int { return mem.backoff[tag].attempts },
 	})
+	// A listing with nothing in it has no older tags to walk to: the backfill is
+	// complete (a 304 is not an empty listing). Otherwise an empty repository
+	// would hold the Rollouts that wait for backfillComplete forever.
+	if !dres.NotModified && len(dres.Refs) == 0 {
+		res.BackfillComplete = true
+	}
 	for _, tag := range res.Transient {
 		mem.failed(tag, now)
 	}

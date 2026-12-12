@@ -275,6 +275,24 @@ var _ = Describe("Source kinds (OCIReleaseSource, HTTPReleaseSource)", func() {
 		Expect(c.Message).To(ContainSubstring("org.opencontainers.image.revision"))
 	})
 
+	It("an empty listing completes the backfill (OCI and HTTP)", func() {
+		createOCI(nil) // the fake has no tags
+		syncOCI()
+		st := getOCI()
+		Expect(st.BackfillComplete).To(BeTrue())
+		Expect(st.Count).To(BeZero())
+		Expect(meta.IsStatusConditionTrue(st.Conditions, kuberikcomv1alpha1.ReadyCondition)).To(BeTrue())
+
+		name += "-h"
+		createHTTP(nil)
+		feed.set()
+		syncHTTP()
+		st = getHTTP()
+		Expect(st.BackfillComplete).To(BeTrue())
+		Expect(meta.IsStatusConditionTrue(st.Conditions, kuberikcomv1alpha1.ReadyCondition)).To(BeTrue())
+		Expect(allSlices()).To(BeEmpty())
+	})
+
 	It("a ReleaseSource, an OCIReleaseSource and an HTTPReleaseSource of one name keep separate catalogues", func() {
 		Expect(k8sClient.Create(ctx, &kuberikcomv1alpha1.ReleaseSource{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
