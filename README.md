@@ -44,6 +44,18 @@ is policy order, numbers are never reused or renumbered, so sealed slices stay s
   its slices; the controller backfills from scratch. Changing the image (or the image
   of the referenced ImageRepository) rebuilds too, after the new config lists
   successfully.
+- **Preexisting**: releases admitted by the source's initial build (the starting release
+  and the backfill walk below it, until `backfillComplete` first becomes true) carry
+  `preexisting: true`; their age is trusted from `created`. Releases admitted later, and
+  the first release of a repository that was still empty at the first listing, never do.
+  `status.initialBuildDone` records the end of the initial build and is never cleared, so
+  a rebuild or slices deleted by hand cannot grant `preexisting` again. Deleting and
+  recreating the ReleaseSource is a new initial build. During an identity-change rebuild
+  the controller keeps each tag's `firstSeen` and `preexisting` in a ConfigMap
+  `<source>-carryover` (owned by the ReleaseSource, deleted when the rebuild completes);
+  tags the old catalogue did not hold get `firstSeen` = now and `preexisting: false`.
+  Catalogues complete before this field existed get `initialBuildDone: true` and no
+  `preexisting` marks.
 
 There is no automatic materialisation: you create one `ReleaseSource` per image and
 set `spec.releaseSourceRef` on each Rollout yourself.

@@ -116,6 +116,7 @@ const (
 // +kubebuilder:rbac:groups=kuberik.com,resources=releasesources/finalizers,verbs=update
 // +kubebuilder:rbac:groups=kuberik.com,resources=releaseslices,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;update;delete
 // +kubebuilder:rbac:groups=image.toolkit.fluxcd.io,resources=imagepolicies;imagerepositories,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
@@ -235,6 +236,12 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	st := rs.Status.DeepCopy()
 	st.ObservedGeneration = rs.Generation
 	mem := r.memFor(rs.UID)
+	// A catalogue that was complete before initialBuildDone existed was built
+	// by an earlier version: its releases carry no preexisting mark, and no
+	// later build may grant one.
+	if st.BackfillComplete {
+		st.InitialBuildDone = true
+	}
 
 	existing, err := r.listSlices(ctx, &rs)
 	if err != nil {
@@ -264,6 +271,9 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// old catalogue serving.
 	id := identity(&rs, src)
 	var pre *source.DiscoverResult
+	// carry is the firstSeen/preexisting memory of a rebuild in progress (nil
+	// outside one).
+	var carry map[string]cat.Carried
 	for _, s := range existing {
 		old, ok := s.Annotations[IdentityAnnotation]
 		if !ok || old == id {
@@ -278,6 +288,12 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return r.unreachable(ctx, &rs, st, now, interval, true, derr)
 		}
 		pre = &dres
+		// The slices hold the only copy of each tag's firstSeen and
+		// preexisting: save them (merged into a rebuild already in progress)
+		// before the reset and the deletes.
+		if carry, err = r.saveCarryOver(ctx, &rs, existing); err != nil {
+			return ctrl.Result{}, err
+		}
 		// Persist the reset before any slice is deleted or written: a rebuild
 		// that dies after its first batch must not leave a stored
 		// backfillComplete=true next to a part-built catalogue.
@@ -305,6 +321,11 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, err
 		}
 		mem.walk = cat.WalkMemory{}
+	}
+	if carry == nil && !st.BackfillComplete {
+		if carry, err = r.loadCarryOver(ctx, &rs); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	mem.blockedID = ""
@@ -432,7 +453,13 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if admitBudget <= 0 {
 		admitBudget = -1 // spent by repairs; 0 would mean unlimited
 	}
-	res := cat.Admit(cat.State{Catalogue: catalogue, BackfillComplete: st.BackfillComplete}, dres.Refs, cat.Config{
+	// Preexisting marks only the initial build. A source whose earlier listing
+	// was empty (nothing admitted, nothing pending) is not in it: its first tag
+	// is a release published while watched. A source with no sync yet, a
+	// catalogue under construction, or a sync that still has work pending is.
+	initialBuild := !st.InitialBuildDone && (len(catalogue) > 0 || st.LastSyncTime == nil ||
+		meta.IsStatusConditionTrue(st.Conditions, kuberikcomv1alpha1.SyncingCondition))
+	res := cat.Admit(cat.State{Catalogue: catalogue, BackfillComplete: st.BackfillComplete, InitialBuild: initialBuild, Carry: carry}, dres.Refs, cat.Config{
 		Less:      src.Less,
 		Resolve:   resolver,
 		Budget:    admitBudget,
@@ -520,6 +547,9 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	st.NextSliceIndex = plan.NextIndex
 	st.BackfillComplete = res.BackfillComplete
+	if res.BackfillComplete {
+		st.InitialBuildDone = true
+	}
 	if len(final) == 0 {
 		st.Newest, st.Artifact = nil, nil
 		meta.RemoveStatusCondition(&st.Conditions, kuberikcomv1alpha1.RevisionFoundCondition)
@@ -543,6 +573,17 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		st.Newest = ref
 		r.setRevisionFound(&rs, st, newest, prevTag)
+	}
+	if carry != nil && res.BackfillComplete {
+		// The rebuild is complete. Store that before the carry-over goes: with
+		// it gone and backfillComplete still unstored, a crash would leave a
+		// rebuild without its memory.
+		if err := r.persist(ctx, &rs, st); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.deleteCarryOver(ctx, &rs); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	pending := leftover > 0 || res.Waiting
 	if !pending {
