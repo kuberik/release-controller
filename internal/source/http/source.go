@@ -107,8 +107,10 @@ func (s *Source) Discover(ctx context.Context, cursor string) (source.DiscoverRe
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
-	case <-ctx.Done():
-		return source.DiscoverResult{}, ctx.Err()
+	default:
+		// Never wait for a slot: a reconcile worker blocked here is a worker
+		// no other source can use. The reconciler requeues shortly.
+		return source.DiscoverResult{}, source.ErrBusy
 	}
 	etag := ""
 	if v, ok := strings.CutPrefix(cursor, cursorETag); ok {

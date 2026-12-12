@@ -113,6 +113,11 @@ func ReasonOf(err error) string {
 	return UnreachableReason
 }
 
+// ErrBusy is returned by Discover when the source has no free fetch slot. It is
+// not a failure of the source: the reconciler requeues shortly and touches no
+// status.
+var ErrBusy = errors.New("no free fetch slot")
+
 // ObjectFactory builds a Source from any source kind. The OCIReleaseSource and
 // HTTPReleaseSource reconcilers use it; the deprecated ReleaseSource keeps
 // Factory.

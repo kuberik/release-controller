@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	nethttp "net/http"
 	"net/http/httptest"
@@ -592,37 +593,81 @@ func TestFingerprintFollowsExpressionAndPolicy(t *testing.T) {
 	}
 }
 
-func TestConcurrentFetchLimit(t *testing.T) {
+func TestFetchSlotIsNeverWaitedFor(t *testing.T) {
 	allowLoopback(t)
 	resetLimits(t, Limits{MaxConcurrentFetches: 1})
-	var cur, peak atomic.Int32
+	release := make(chan struct{})
+	entered := make(chan struct{}, 4)
 	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
-		n := cur.Add(1)
-		for {
-			p := peak.Load()
-			if n <= p || peak.CompareAndSwap(p, n) {
-				break
-			}
-		}
-		time.Sleep(150 * time.Millisecond)
-		cur.Add(-1)
+		entered <- struct{}{}
+		<-release
 		_, _ = w.Write([]byte(`[]`))
 	}))
 	defer srv.Close()
 	s := newSource(t, srv.URL, `body`, &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}})
-	var wg sync.WaitGroup
-	for i := 0; i < 3; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := s.Discover(context.Background(), ""); err != nil {
-				t.Error(err)
-			}
-		}()
+	done := make(chan error, 1)
+	go func() { _, err := s.Discover(context.Background(), ""); done <- err }()
+	<-entered // the only slot is taken
+	start := time.Now()
+	_, err := s.Discover(context.Background(), "")
+	if !errors.Is(err, source.ErrBusy) {
+		t.Fatalf("want ErrBusy, got %v", err)
 	}
-	wg.Wait()
-	if peak.Load() != 1 {
-		t.Fatalf("peak concurrent fetches = %d, want 1", peak.Load())
+	if time.Since(start) > time.Second {
+		t.Fatal("a busy source must answer at once")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// the slot is free again
+	if _, err := s.Discover(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCredentialsStayDroppedAfterAHostChange(t *testing.T) {
+	allowLoopback(t)
+	pol := &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}}
+	var mu sync.Mutex
+	seen := map[string][]string{} // path -> Authorization values
+	var a, b *httptest.Server
+	rec := func(r *nethttp.Request) {
+		mu.Lock()
+		seen[r.URL.Path] = append(seen[r.URL.Path], r.Header.Get("Authorization"))
+		mu.Unlock()
+	}
+	a = httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		rec(r)
+		switch r.URL.Path {
+		case "/start": // same host:port hop first: credentials stay
+			nethttp.Redirect(w, r, a.URL+"/same", nethttp.StatusFound)
+		case "/same":
+			nethttp.Redirect(w, r, b.URL+"/other", nethttp.StatusFound)
+		default:
+			_, _ = w.Write([]byte(`["x"]`))
+		}
+	}))
+	defer a.Close()
+	b = httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		rec(r)
+		nethttp.Redirect(w, r, a.URL+"/final", nethttp.StatusFound) // back to A
+	}))
+	defer b.Close()
+	s, _ := New(Config{URL: a.URL + "/start", Insecure: true, Timeout: 5 * time.Second, Expression: `body.map(x, {"tag": x})`, Policy: pol, Auth: Auth{BearerToken: "tok"}})
+	if _, err := s.Discover(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen["/start"][0] != "Bearer tok" || seen["/same"][0] != "Bearer tok" {
+		t.Fatalf("same host:port redirect must keep the credentials: %v", seen)
+	}
+	if seen["/other"][0] != "" {
+		t.Fatalf("B must get none: %v", seen)
+	}
+	if seen["/final"][0] != "" {
+		t.Fatalf("A -> B -> A must send A none: %v", seen)
 	}
 }
 

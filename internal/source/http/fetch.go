@@ -196,8 +196,14 @@ func (f *fetcher) get(ctx context.Context, etag string) (fetched, error) {
 
 	first := f.url
 	u := f.url
+	// Once a redirect has left the host the user named, credentials stay
+	// dropped for the rest of the chain: A -> B -> A sends A none.
+	dropped := false
 	for hop := 0; ; hop++ {
-		sameHost := strings.EqualFold(u.Host, first.Host)
+		if !strings.EqualFold(u.Host, first.Host) {
+			dropped = true
+		}
+		sameHost := !dropped
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return fetched{}, fmt.Errorf("GET %s: %s", redactURL(u), scrub(err, u))
