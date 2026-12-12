@@ -371,3 +371,74 @@ func TestCheckSequencesRefusesCollidingTags(t *testing.T) {
 		t.Fatalf("the same tag twice is a harmless duplicate: %v", err)
 	}
 }
+
+func TestKindLetterNamesAndLabels(t *testing.T) {
+	for _, c := range []struct{ letter, kind, first string }{
+		{"", "", "src-00000"},
+		{"o", "OCIReleaseSource", "src-o00000"},
+		{"h", "HTTPReleaseSource", "src-h00000"},
+	} {
+		cf := cfg(2)
+		cf.KindLetter, cf.Kind = c.letter, c.kind
+		p := Compute(Input{New: []v1alpha1.Release{rel("a", 1), rel("b", 2), rel("c", 3)}}, cf)
+		if len(p.Creates) != 2 || p.Creates[0].Name != c.first {
+			t.Fatalf("%q: names %v", c.letter, p.Creates)
+		}
+		for _, s := range p.Creates {
+			got, has := s.Labels[v1alpha1.ReleaseSourceKindLabel]
+			if (c.kind == "") == has || got != c.kind {
+				t.Fatalf("%q: kind label %q (present %v)", c.letter, got, has)
+			}
+			if s.Labels[v1alpha1.ReleaseSourceLabel] != "src" {
+				t.Fatalf("name label missing: %v", s.Labels)
+			}
+		}
+	}
+}
+
+func TestKindLetterIndexNeverMatchesAnotherKind(t *testing.T) {
+	cases := []struct {
+		letter, name string
+		idx          int32
+		ok           bool
+	}{
+		{"", "src-00007", 7, true},
+		{"", "src-o00007", 0, false},
+		{"", "src-h00007", 0, false},
+		{"o", "src-o00007", 7, true},
+		{"o", "src-00007", 0, false},
+		{"o", "src-h00007", 0, false},
+		{"h", "src-h00012", 12, true},
+		{"h", "src-o00012", 0, false},
+		{"o", "src-o-1", 0, false},
+		{"o", "other-o00001", 0, false},
+	}
+	for _, c := range cases {
+		idx, ok := Index("src", c.letter, c.name)
+		if ok != c.ok || idx != c.idx {
+			t.Errorf("Index(src,%q,%q) = %d,%v want %d,%v", c.letter, c.name, idx, ok, c.idx, c.ok)
+		}
+	}
+	// The three kinds never compute the same name for the same index.
+	seen := map[string]bool{}
+	for _, l := range []string{"", "o", "h"} {
+		n := SliceName("api", l, 3)
+		if seen[n] {
+			t.Fatalf("collision on %s", n)
+		}
+		seen[n] = true
+	}
+}
+
+func TestKindLetterNextIndexSkipsOnlyOwnSlices(t *testing.T) {
+	cf := cfg(2)
+	cf.KindLetter, cf.Kind = "h", "HTTPReleaseSource"
+	other := v1alpha1.ReleaseSlice{} // a deprecated-kind slice of the same source name is not ours
+	other.Name = "src-00009"
+	existing := v1alpha1.ReleaseSlice{Releases: []v1alpha1.Release{rel("a", 1)}}
+	existing.Name = "src-h00003"
+	p := Compute(Input{Existing: []v1alpha1.ReleaseSlice{existing}, New: []v1alpha1.Release{rel("b", 2), rel("c", 3)}}, cf)
+	if p.NextIndex != 5 || p.Creates[0].Name != "src-h00004" {
+		t.Fatalf("next %d creates %v", p.NextIndex, p.Creates)
+	}
+}

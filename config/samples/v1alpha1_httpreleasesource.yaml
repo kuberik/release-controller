@@ -4,6 +4,21 @@ metadata:
   labels:
     app.kubernetes.io/name: release-controller
     app.kubernetes.io/managed-by: kustomize
-  name: httpreleasesource-sample
+  name: eks
 spec:
-  # TODO(user): Add fields here
+  url: https://endoflife.date/api/v1/products/amazon-eks
+  interval: 6h
+  releases: |
+    body.result.releases
+      .filter(r, r.name.matches('^1\\.[0-9]+$'))
+      .map(r, {
+        "tag": r.name,
+        "version": r.name + ".0",
+        "created": r.releaseDate,
+        "url": r.?latest.link.orValue(""),
+        "requires": {"upgrade-from": ">=1." + string(int(r.name.split(".")[1]) - 1) + ".0-0"},
+        "metadata": {"endOfSupport": r.?eolFrom.orValue("")}
+      })
+  policy:
+    semver:
+      range: ">=1.30.0"
