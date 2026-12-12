@@ -110,6 +110,15 @@ func (r *ReleaseSourceReconciler) saveCarryOver(ctx context.Context, rs *kuberik
 			return nil, err
 		}
 		// Written by an earlier attempt the reader did not show yet: merge.
+		// A ConfigMap of that name that this source does not control is
+		// someone else's: refuse it rather than retry forever.
+		existing := &corev1.ConfigMap{}
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(cm), existing); err != nil {
+			return nil, err
+		}
+		if !metav1.IsControlledBy(existing, rs) {
+			return nil, fmt.Errorf("ConfigMap %s/%s exists and is not owned by ReleaseSource %s; delete or rename it so the catalogue can be rebuilt", existing.Namespace, existing.Name, rs.Name)
+		}
 		return r.saveCarryOver(ctx, rs, old)
 	}
 	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {

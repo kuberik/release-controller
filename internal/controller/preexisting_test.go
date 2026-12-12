@@ -149,6 +149,16 @@ var _ = Describe("preexisting and the rebuild carry-over", func() {
 		Expect(after[hidden].FirstSeen.Time.After(before[fakeTag(13)].FirstSeen.Time)).To(BeTrue())
 	})
 
+	It("a foreign ConfigMap under the carry-over name fails the rebuild instead of looping", func() {
+		fake.addN(1, 6)
+		complete()
+		foreign := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name + carryOverSuffix, Namespace: ns}}
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		setFP("v2")
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).To(MatchError(ContainSubstring("is not owned by ReleaseSource")))
+	})
+
 	It("a second identity change mid-rebuild merges into the carry-over", func() {
 		fake.addN(1, 21)
 		complete()
