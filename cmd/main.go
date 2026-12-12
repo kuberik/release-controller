@@ -212,6 +212,20 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "ReleaseSource")
 		os.Exit(1)
 	}
+	if err := (&controller.OCIReleaseSourceReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "OCIReleaseSource")
+		os.Exit(1)
+	}
+	if err := (&controller.HTTPReleaseSourceReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "HTTPReleaseSource")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

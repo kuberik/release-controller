@@ -38,8 +38,8 @@ const (
 	RevisionFoundCondition = "RevisionFound"
 )
 
-// ReleaseSourceSpec is a discriminated union: exactly one source member must
-// be set. v1 has only oci.
+// ReleaseSourceSpec is the deprecated union: only oci. New sources use
+// OCIReleaseSource or HTTPReleaseSource.
 type ReleaseSourceSpec struct {
 	// OCI lists tags of an OCI repository.
 	// +optional
@@ -117,7 +117,8 @@ type TagFilter struct {
 	Extract string `json:"extract,omitempty"`
 }
 
-// OrderPolicy picks how tags are ordered (Flux ImagePolicy shape). At most one member.
+// OrderPolicy picks how tags are ordered (Flux ImagePolicy shape). Exactly one member.
+// +kubebuilder:validation:MinProperties=1
 // +kubebuilder:validation:MaxProperties=1
 type OrderPolicy struct {
 	// +optional
@@ -210,7 +211,8 @@ type ReleaseSourceStatus struct {
 	Cursor string `json:"cursor,omitempty"`
 	// +optional
 	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
-	// Conditions: Ready, SourceReachable, Syncing, RevisionFound.
+	// Conditions: Ready, SourceReachable, Syncing, RevisionFound, and Deprecated
+	// on the deprecated ReleaseSource kind.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -228,6 +230,10 @@ type ReleaseSourceStatus struct {
 // +kubebuilder:validation:XValidation:rule="has(self.spec.oci)",message="exactly one source must be set"
 
 // ReleaseSource is the Schema for the releasesources API.
+//
+// This kind is deprecated: replaced by OCIReleaseSource (the spec.oci fields lifted one
+// level). It is reconciled for one more release, with a Deprecated condition,
+// and has no http member.
 type ReleaseSource struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

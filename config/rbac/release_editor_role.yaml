@@ -1,4 +1,4 @@
-# Users edit ReleaseSources through the built-in edit role. ReleaseSlice is
+# Users edit release sources through the built-in edit role. ReleaseSlice is
 # never user-writable, so it is deliberately absent here.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -9,8 +9,8 @@ metadata:
     rbac.authorization.k8s.io/aggregate-to-edit: "true"
 rules:
 - apiGroups: ["kuberik.com"]
-  resources: ["releasesources"]
+  resources: ["releasesources", "ocireleasesources", "httpreleasesources"]
   verbs: ["create", "update", "patch", "delete"]
 - apiGroups: ["kuberik.com"]
-  resources: ["releasesources/status"]
+  resources: ["releasesources/status", "ocireleasesources/status", "httpreleasesources/status"]
   verbs: ["get"]
