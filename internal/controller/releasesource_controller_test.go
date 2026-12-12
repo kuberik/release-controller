@@ -55,13 +55,14 @@ type fakeSource struct {
 	notModified bool
 	resolves    int
 	rejects     map[string]string // tag -> permanent rejection reason
+	noRevision  map[string]bool   // tag -> resolves without a revision
 	ident       string
 	fp          string
 	skippedLong int
 }
 
 func newFake() *fakeSource {
-	return &fakeSource{created: map[string]time.Time{}, unresolved: map[string]bool{}, rejects: map[string]string{}}
+	return &fakeSource{created: map[string]time.Time{}, unresolved: map[string]bool{}, rejects: map[string]string{}, noRevision: map[string]bool{}}
 }
 
 func fakeTag(i int) string {
@@ -118,6 +119,9 @@ func (f *fakeSource) Resolve(_ context.Context, ref source.Ref) (source.Release,
 	}
 	if c := f.created[ref.Tag]; !c.IsZero() {
 		r.Created = metav1.NewTime(c)
+	}
+	if f.noRevision[ref.Tag] {
+		r.Revision = nil
 	}
 	return r, nil
 }
@@ -692,6 +696,38 @@ var _ = Describe("ReleaseSource Controller (fake source)", func() {
 		Expect(fake.resolves).To(Equal(resolves))
 		Expect(rvs()).To(Equal(rv))
 		Expect(rec.Events).To(BeEmpty())
+	})
+
+	It("a newest release without a revision sets RevisionFound=False and is evented once", func() {
+		create(nil)
+		fake.addN(0, 2)
+		bare := fake.add(2)
+		fake.noRevision[bare] = true
+		sync()
+		cond := meta.FindStatusCondition(getRS().Status.Conditions, kuberikcomv1alpha1.RevisionFoundCondition)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("RevisionMissing"))
+		Expect(cond.Message).To(ContainSubstring(bare))
+		Expect(cond.Message).To(ContainSubstring("org.opencontainers.image.revision"))
+		events := 0
+		for len(rec.Events) > 0 {
+			if e := <-rec.Events; strings.Contains(e, "RevisionMissing") && strings.Contains(e, bare) {
+				events++
+			}
+		}
+		Expect(events).To(Equal(1))
+
+		clock = clock.Add(time.Hour)
+		sync()
+		Expect(rec.Events).To(BeEmpty())
+
+		fake.add(3)
+		clock = clock.Add(time.Hour)
+		sync()
+		cond = meta.FindStatusCondition(getRS().Status.Conditions, kuberikcomv1alpha1.RevisionFoundCondition)
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(getRS().Status.Newest.Revision).NotTo(BeEmpty())
 	})
 
 	It("TagsSkipped is evented only when the count changes", func() {

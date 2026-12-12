@@ -10,12 +10,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
 	"github.com/fluxcd/pkg/apis/meta"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -611,13 +618,162 @@ func TestFingerprintCoversPolicyFilterAndExclusions(t *testing.T) {
 	if base != fp(Config{Policy: alpha}) {
 		t.Fatal("fingerprint must be stable")
 	}
-	for name, c := range map[string]Config{
+	for field, c := range map[string]Config{
 		"policy":  {Policy: &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{Order: "desc"}}},
 		"filter":  {Policy: alpha, FilterTags: &v1alpha1.TagFilter{Pattern: "^main-"}},
 		"exclude": {Policy: alpha, Exclude: []string{"-rc"}},
 	} {
 		if fp(c) == base {
-			t.Fatalf("a changed %s must change the fingerprint", name)
+			t.Fatalf("a changed %s must change the fingerprint", field)
 		}
+	}
+}
+
+// pushImage writes a real image (config blob included) built from labels.
+func (r *reg) image(labels map[string]string) v1.Image {
+	r.t.Helper()
+	img, err := mutate.ConfigFile(mutate.MediaType(empty.Image, types.OCIManifestSchema1),
+		&v1.ConfigFile{OS: "linux", Architecture: "amd64", Config: v1.Config{Labels: labels}})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return mutate.ConfigMediaType(img, types.OCIConfigJSON)
+}
+
+func (r *reg) ref(tag string) name.Reference {
+	ref, err := name.ParseReference(r.host+"/"+testRepo+":"+tag, name.Insecure)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return ref
+}
+
+// stockMetadataActionLabels is what docker/metadata-action puts in
+// steps.meta.outputs.labels (and so in the image config with
+// build-push-action's labels input).
+var stockMetadataActionLabels = map[string]string{
+	"org.opencontainers.image.created":     "2026-12-01T10:00:00.000Z",
+	"org.opencontainers.image.description": "the web app",
+	"org.opencontainers.image.licenses":    "Apache-2.0",
+	"org.opencontainers.image.revision":    "0123456789abcdef0123456789abcdef01234567",
+	"org.opencontainers.image.source":      "https://github.com/acme/web",
+	"org.opencontainers.image.title":       "web",
+	"org.opencontainers.image.url":         "https://github.com/acme/web",
+	"org.opencontainers.image.version":     "main",
+	// a base image's label must not declare a requirement or a barrier
+	RequiresAnnotationPrefix + "db": "^1.0.0",
+	RollbackBarrierAnnotation:       "true",
+}
+
+// buildxIndex is a build-push-action push: an index with the platform image
+// and a provenance attestation (listed first here so it must be skipped),
+// with manifest annotations only on the platform image when childAnn is set.
+func (r *reg) buildxIndex(tag string, labels, childAnn, indexAnn map[string]string) string {
+	r.t.Helper()
+	att := r.image(map[string]string{"org.opencontainers.image.revision": "attestation-must-be-skipped"})
+	img := r.image(labels)
+	if childAnn != nil {
+		img = mutate.Annotations(img, childAnn).(v1.Image)
+	}
+	idx := mutate.AppendManifests(mutate.IndexMediaType(empty.Index, types.OCIImageIndex),
+		mutate.IndexAddendum{Add: att, Descriptor: v1.Descriptor{
+			Platform:    &v1.Platform{OS: "unknown", Architecture: "unknown"},
+			Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"},
+		}},
+		mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}}},
+	)
+	if indexAnn != nil {
+		idx = mutate.Annotations(idx, indexAnn).(v1.ImageIndex)
+	}
+	if err := remote.WriteIndex(r.ref(tag), idx); err != nil {
+		r.t.Fatal(err)
+	}
+	d, _ := idx.Digest()
+	return d.String()
+}
+
+func TestRevisionFromConfigLabelsUnderIndex(t *testing.T) {
+	r := newReg(t, nil)
+	idxDigest := r.buildxIndex("main-1", stockMetadataActionLabels, nil, nil)
+	s := newSrc(t, r, nil, nil)
+
+	rel := resolve(t, s, "main-1")
+	if rel.MetadataUnresolved || rel.Digest == nil || *rel.Digest != idxDigest {
+		t.Fatalf("want the index digest %s, got %+v", idxDigest, rel)
+	}
+	if rel.Revision == nil || *rel.Revision != "0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("revision from config labels: %+v", rel.Revision)
+	}
+	if rel.Version != nil {
+		t.Fatalf("version is the contract version and stays annotation-only: %q", *rel.Version)
+	}
+	if !rel.Created.Equal(&metav1.Time{Time: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)}) {
+		t.Fatalf("created from config labels: %v", rel.Created)
+	}
+	if rel.Requires != nil || rel.Metadata != nil {
+		t.Fatalf("requires/rollback-barrier must stay annotation-only: %+v %+v", rel.Requires, rel.Metadata)
+	}
+	am, err := s.Artifact(context.Background(), rel)
+	if err != nil || am.SourceURL != "https://github.com/acme/web" || am.Title != "web" || am.Description != "the web app" {
+		t.Fatalf("artifact from config labels: %+v %v", am, err)
+	}
+	// A fresh Source (no Resolve cache) reads the same through Artifact.
+	am, err = newSrc(t, r, nil, nil).Artifact(context.Background(), source.Release{Tag: "main-1"})
+	if err != nil || am.SourceURL != "https://github.com/acme/web" {
+		t.Fatalf("uncached artifact: %+v %v", am, err)
+	}
+}
+
+func TestRevisionPrecedence(t *testing.T) {
+	r := newReg(t, nil)
+	childAnn := map[string]string{"org.opencontainers.image.revision": "child", "org.opencontainers.image.source": "https://child"}
+	r.buildxIndex("child-wins", stockMetadataActionLabels, childAnn, nil)
+	r.buildxIndex("index-wins", stockMetadataActionLabels, childAnn,
+		map[string]string{"org.opencontainers.image.revision": "index"})
+	s := newSrc(t, r, nil, nil)
+
+	if rel := resolve(t, s, "child-wins"); rel.Revision == nil || *rel.Revision != "child" {
+		t.Fatalf("child annotations beat labels: %+v", rel)
+	}
+	rel := resolve(t, s, "index-wins")
+	if rel.Revision == nil || *rel.Revision != "index" {
+		t.Fatalf("index annotation wins: %+v", rel.Revision)
+	}
+	if am, _ := s.Artifact(context.Background(), rel); am.SourceURL != "https://child" {
+		t.Fatalf("source falls back to the child: %+v", am)
+	}
+}
+
+func TestRevisionFromLabelsOnSingleManifest(t *testing.T) { // jib, buildpacks
+	r := newReg(t, nil)
+	if err := remote.Write(r.ref("v1.0.0"), r.image(stockMetadataActionLabels)); err != nil {
+		t.Fatal(err)
+	}
+	rel := resolve(t, newSrc(t, r, nil, nil), "v1.0.0")
+	if rel.Revision == nil || *rel.Revision != "0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("%+v", rel)
+	}
+}
+
+func TestNoFallbackFetchWhenTopLevelComplete(t *testing.T) {
+	var blobGets atomic.Int32
+	r := newReg(t, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/blobs/") {
+				blobGets.Add(1)
+			}
+			h.ServeHTTP(w, req)
+		})
+	})
+	r.buildxIndex("full", stockMetadataActionLabels, nil, map[string]string{
+		"org.opencontainers.image.revision": "abc", "org.opencontainers.image.source": "https://x"})
+	r.buildxIndex("bare", map[string]string{}, nil, nil)
+	s := newSrc(t, r, nil, nil)
+	blobGets.Store(0)
+	if rel := resolve(t, s, "full"); *rel.Revision != "abc" || blobGets.Load() != 0 {
+		t.Fatalf("complete top level must not fetch more: revision %v, blob GETs %d", rel.Revision, blobGets.Load())
+	}
+	if rel := resolve(t, s, "bare"); rel.Revision != nil || rel.MetadataUnresolved {
+		t.Fatalf("an image with no revision anywhere resolves without one: %+v", rel)
 	}
 }
