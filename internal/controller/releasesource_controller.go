@@ -881,8 +881,13 @@ func (r *ReleaseSourceReconciler) setRevisionFound(rs kuberikcomv1alpha1.Release
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "Found", fmt.Sprintf("newest release %s has revision %s", newest.Tag, *newest.Revision)
 	} else {
 		cond.Status, cond.Reason = metav1.ConditionFalse, "RevisionMissing"
-		cond.Message = fmt.Sprintf("newest release %s has no org.opencontainers.image.revision, so GitHub deployments and waves skip it; "+
-			"set it to the commit SHA when building the image (an annotation, or a config label as docker/metadata-action sets)", newest.Tag)
+		if rs.SourceKind() == kuberikcomv1alpha1.KindHTTPReleaseSource {
+			cond.Message = fmt.Sprintf("newest release %s has no revision, so GitHub deployments and waves skip it; "+
+				"have the `releases` expression return a \"revision\" key", newest.Tag)
+		} else {
+			cond.Message = fmt.Sprintf("newest release %s has no org.opencontainers.image.revision, so GitHub deployments and waves skip it; "+
+				"set it to the commit SHA when building the image (an annotation, or a config label as docker/metadata-action sets)", newest.Tag)
+		}
 		if newest.Tag != prevTag {
 			r.event(rs, "Warning", "RevisionMissing", cond.Message)
 		}

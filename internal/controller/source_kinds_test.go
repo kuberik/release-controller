@@ -256,6 +256,25 @@ var _ = Describe("Source kinds (OCIReleaseSource, HTTPReleaseSource)", func() {
 		Expect(h.Spec.Timeout.Duration).To(Equal(60 * time.Second))
 	})
 
+	It("RevisionMissing names the expression for an HTTPReleaseSource and the image for OCI", func() {
+		createHTTP(nil)
+		feed.set("1.30")
+		syncHTTP()
+		c := meta.FindStatusCondition(getHTTP().Conditions, kuberikcomv1alpha1.RevisionFoundCondition)
+		Expect(c).NotTo(BeNil())
+		Expect(c.Status).To(Equal(metav1.ConditionFalse))
+		Expect(c.Reason).To(Equal("RevisionMissing"))
+		Expect(c.Message).To(Equal("newest release 1.30 has no revision, so GitHub deployments and waves skip it; have the `releases` expression return a \"revision\" key"))
+		Expect(drainEvents()).To(ContainSubstring("RevisionMissing"))
+
+		createOCI(nil)
+		tag := oci.add(0)
+		oci.noRevision[tag] = true
+		syncOCI()
+		c = meta.FindStatusCondition(getOCI().Conditions, kuberikcomv1alpha1.RevisionFoundCondition)
+		Expect(c.Message).To(ContainSubstring("org.opencontainers.image.revision"))
+	})
+
 	It("a ReleaseSource, an OCIReleaseSource and an HTTPReleaseSource of one name keep separate catalogues", func() {
 		Expect(k8sClient.Create(ctx, &kuberikcomv1alpha1.ReleaseSource{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
