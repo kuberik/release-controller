@@ -19,45 +19,54 @@ package controller
 import (
 	"context"
 
-	"k8s.io/apimachinery/pkg/runtime"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kuberikcomv1alpha1 "github.com/kuberik/release-controller/api/v1alpha1"
+	"github.com/kuberik/release-controller/internal/source"
 )
 
-// OCIReleaseSourceReconciler reconciles a OCIReleaseSource object
+// OCIReleaseSourceReconciler reconciles OCIReleaseSource objects with the
+// sync, slicer and catalogue code it shares with the other source kinds.
 type OCIReleaseSourceReconciler struct {
-	client.Client
-	Scheme *runtime.Scheme
+	// Core holds the shared clients, limits and per-source memory.
+	Core *ReleaseSourceReconciler
+	// SourceFactory builds the Source. Nil means the registered OCI factory.
+	SourceFactory source.ObjectFactory
 }
 
 // +kubebuilder:rbac:groups=kuberik.com,resources=ocireleasesources,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kuberik.com,resources=ocireleasesources/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=kuberik.com,resources=ocireleasesources/finalizers,verbs=update
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the OCIReleaseSource object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.22.4/pkg/reconcile
+// Reconcile runs one sync of an OCIReleaseSource.
 func (r *OCIReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
-
-	// TODO(user): your logic here
-
-	return ctrl.Result{}, nil
+	var obj kuberikcomv1alpha1.OCIReleaseSource
+	if err := r.Core.Get(ctx, req.NamespacedName, &obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			forgetMetrics(kuberikcomv1alpha1.KindOCIReleaseSource, req.Namespace, req.Name)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return r.Core.syncSource(ctx, &obj, syncKind{
+		defaultInterval: defaultInterval,
+		carryLegacy:     true,
+		newSource: func(ctx context.Context, reader client.Reader) (source.Source, error) {
+			f := r.SourceFactory
+			if f == nil {
+				var err error
+				if f, err = source.LookupObject(kuberikcomv1alpha1.KindOCIReleaseSource); err != nil {
+					return nil, err
+				}
+			}
+			return f(ctx, reader, &obj)
+		},
+	})
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// SetupWithManager registers the controller.
 func (r *OCIReleaseSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&kuberikcomv1alpha1.OCIReleaseSource{}).
-		Named("ocireleasesource").
-		Complete(r)
+	return r.Core.setupKind(mgr, &kuberikcomv1alpha1.OCIReleaseSource{}, "ocireleasesource", r)
 }

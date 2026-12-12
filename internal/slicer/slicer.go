@@ -8,7 +8,7 @@
 //   - releases never move between slices; new releases (given in admission
 //     order: incremental ascending, then backfill descending) fill the open
 //     slice (sealed=false) and the overflow goes into new slices named
-//     <source>-<5-digit index>;
+//     <source>-<kind letter><5-digit index>;
 //   - a slice is sealed in the same write that fills it, at MaxPerSlice
 //     releases or when its encoded size reaches MaxBytes;
 //   - repairs replace an unresolved release in place, even in a sealed slice;
@@ -37,8 +37,16 @@ import (
 // Config carries everything the plan depends on besides the slices.
 type Config struct {
 	Namespace string
-	// Source is the ReleaseSource name; slices are named <Source>-<index>.
+	// Source is the source's name; slices are named <Source>-<KindLetter><index>.
 	Source string
+	// KindLetter sits between the source name and the 5-digit index: "o" for
+	// OCIReleaseSource, "h" for HTTPReleaseSource, "" for the deprecated
+	// ReleaseSource. The last segment of a letter name is never all digits, so
+	// two kinds never compute the same slice name.
+	KindLetter string
+	// Kind is written as the kuberik.com/release-source-kind label on created
+	// slices; "" writes no label (the deprecated ReleaseSource).
+	Kind string
 	// Owner is set on created slices (controller=true).
 	Owner metav1.OwnerReference
 	// Annotations are set on created slices.
@@ -132,15 +140,18 @@ func EncodedSize(s *v1alpha1.ReleaseSlice) int {
 	return len(b)
 }
 
-// SliceName is the deterministic slice name.
-func SliceName(source string, index int32) string {
-	return fmt.Sprintf("%s-%05d", source, index)
+// SliceName is the deterministic slice name: <source>-<letter><5-digit index>.
+func SliceName(source, letter string, index int32) string {
+	return fmt.Sprintf("%s-%s%05d", source, letter, index)
 }
 
-// Index parses the index out of a slice name of the given source.
-func Index(source, name string) (int32, bool) {
-	rest, ok := strings.CutPrefix(name, source+"-")
+// Index parses the index out of a slice name of the given source and kind letter.
+func Index(source, letter, name string) (int32, bool) {
+	rest, ok := strings.CutPrefix(name, source+"-"+letter)
 	if !ok {
+		return 0, false
+	}
+	if letter != "" && strings.HasPrefix(rest, "-") {
 		return 0, false
 	}
 	n, err := strconv.ParseInt(rest, 10, 32)
@@ -208,7 +219,7 @@ func Compute(in Input, cfg Config) Plan {
 	next := cfg.NextIndex
 	for i := range orig {
 		slices[i] = *orig[i].DeepCopy()
-		if idx, ok := Index(cfg.Source, slices[i].Name); ok && idx >= next {
+		if idx, ok := Index(cfg.Source, cfg.KindLetter, slices[i].Name); ok && idx >= next {
 			next = idx + 1
 		}
 	}
@@ -290,14 +301,18 @@ func Compute(in Input, cfg Config) Plan {
 			}
 		}
 		newSlice := func() v1alpha1.ReleaseSlice {
-			name := SliceName(cfg.Source, next)
+			name := SliceName(cfg.Source, cfg.KindLetter, next)
 			next++
 			created[name] = true
 			o := cfg.Owner
+			labels := map[string]string{v1alpha1.ReleaseSourceLabel: cfg.Source}
+			if cfg.Kind != "" {
+				labels[v1alpha1.ReleaseSourceKindLabel] = cfg.Kind
+			}
 			return v1alpha1.ReleaseSlice{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: name, Namespace: cfg.Namespace,
-					Labels:          map[string]string{v1alpha1.ReleaseSourceLabel: cfg.Source},
+					Labels:          labels,
 					Annotations:     cfg.Annotations,
 					OwnerReferences: []metav1.OwnerReference{o},
 				},

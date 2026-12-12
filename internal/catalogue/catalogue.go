@@ -95,6 +95,12 @@ type Config struct {
 	// A walk tag whose failure would be its MaxAttempts-th is excluded (see
 	// Result.Unresolvable) so the walk can finish. Nil means never.
 	Attempts func(tag string) int
+	// CarriedFirstSeen holds firstSeen values of an earlier catalogue of the
+	// same source (a rebuild, or a renamed ReleaseSource's slices). A tag in it
+	// is admitted with that firstSeen instead of Now, so cooldown clocks and
+	// "when did we first see this" survive the rebuild. Tags not in it are new:
+	// firstSeen is Now.
+	CarriedFirstSeen map[string]time.Time
 }
 
 // MaxAttempts is the number of transient resolve failures after which a
@@ -212,11 +218,17 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 	// resolve calls the source and normalises the release; it records nothing.
 	resolve := func(ref source.Ref) (v1alpha1.Release, string) {
 		out := cfg.Resolve(ref)
-		res.Resolves++
+		if ref.Partial == nil { // a listing that carries the full release costs nothing to "resolve"
+			res.Resolves++
+		}
 		rel := out.Release
 		rel.Tag = ref.Tag
 		if rel.FirstSeen.IsZero() {
-			rel.FirstSeen = metav1.NewTime(cfg.Now)
+			if t, ok := cfg.CarriedFirstSeen[ref.Tag]; ok && !t.IsZero() {
+				rel.FirstSeen = metav1.NewTime(t)
+			} else {
+				rel.FirstSeen = metav1.NewTime(cfg.Now)
+			}
 		}
 		if out.Rejected != "" {
 			rel.MetadataUnresolved = true
@@ -244,7 +256,7 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 	if max != nil {
 		next := max.Sequence + 1
 		for i, ref := range ahead {
-			if res.Resolves >= budget {
+			if ref.Partial == nil && res.Resolves >= budget {
 				res.Leftover += len(ahead) - i
 				break
 			}
@@ -313,7 +325,7 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 	done := true
 	for i := start; i < len(below); i++ {
 		ref := below[i]
-		if res.Resolves >= budget {
+		if ref.Partial == nil && res.Resolves >= budget {
 			res.Leftover += len(below) - i
 			done = false
 			break

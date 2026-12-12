@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kuberikcomv1alpha1 "github.com/kuberik/release-controller/api/v1alpha1"
 	cat "github.com/kuberik/release-controller/internal/catalogue"
@@ -104,6 +105,16 @@ type sourceMem struct {
 	blockedID string
 	// unresolvable are backfill tags already reported as TagUnresolvable.
 	unresolvable map[string]bool
+	// carry holds firstSeen of an earlier catalogue of this source (a rebuild
+	// in progress, or the same-named ReleaseSource's slices). It lives across
+	// the reconciles of a multi-batch rebuild and is dropped once the rebuild
+	// is complete. Losing it (a restart mid-rebuild) restarts the clocks of the
+	// tags not yet re-admitted, nothing else.
+	carry map[string]time.Time
+	// legacyLoaded: the same-named ReleaseSource slices were read once.
+	legacyLoaded bool
+	// emptyReported: the ReleasesEmpty Warning fired for the current empty result.
+	emptyReported bool
 }
 
 const (
@@ -170,29 +181,50 @@ func (m *sourceMem) held(tag string, now time.Time) bool {
 	return ok && now.Before(e.next)
 }
 
-// identity is what the catalogue was built from: the spec's image or
-// imagePolicyRef name and, for a reference, the repository the referenced
+// identity is what the catalogue was built from. OCI kinds: the spec's image
+// or imagePolicyRef name and, for a reference, the repository the referenced
 // objects resolve to now (a changed ImageRepository image is a new catalogue).
-func identity(rs *kuberikcomv1alpha1.ReleaseSource, src source.Source) string {
-	o := rs.Spec.OCI
-	if o == nil {
+// The string is the same for a ReleaseSource and the OCIReleaseSource that
+// replaces it, which is what lets the new kind read the old slices' firstSeen.
+// HTTP: the URL's hash (the URL can carry a token; the identity sits on every
+// slice).
+func identity(obj kuberikcomv1alpha1.ReleaseSourceObject, src source.Source) string {
+	var id string
+	switch o := obj.(type) {
+	case *kuberikcomv1alpha1.HTTPReleaseSource:
+		i, _ := src.(source.Identifier)
+		if i == nil {
+			return ""
+		}
+		id = "url:" + i.Identity()
+	case *kuberikcomv1alpha1.ReleaseSource:
+		if o.Spec.OCI == nil {
+			return ""
+		}
+		id = ociIdentity(o.Spec.OCI, src)
+	case *kuberikcomv1alpha1.OCIReleaseSource:
+		id = ociIdentity(o.Spec.OCISource(), src)
+	default:
 		return ""
 	}
-	var id string
-	if o.ImagePolicyRef != nil {
-		id = "imagePolicyRef:" + o.ImagePolicyRef.Name
-		if i, ok := src.(source.Identifier); ok && i.Identity() != "" {
-			id += "@" + i.Identity()
-		}
-	} else {
-		id = "image:" + o.Image
-	}
-	// The effective policy, filterTags and exclusion list decide the order the
-	// stored sequences encode: a change is a new catalogue.
+	// The effective policy, filterTags and exclusion list (OCI) or expression
+	// and policy (HTTP) decide the order the stored sequences encode: a change
+	// is a new catalogue.
 	if f, ok := src.(source.Fingerprinter); ok && f.Fingerprint() != "" {
 		id += "#" + f.Fingerprint()
 	}
 	return id
+}
+
+func ociIdentity(o *kuberikcomv1alpha1.OCISource, src source.Source) string {
+	if o.ImagePolicyRef != nil {
+		id := "imagePolicyRef:" + o.ImagePolicyRef.Name
+		if i, ok := src.(source.Identifier); ok && i.Identity() != "" {
+			id += "@" + i.Identity()
+		}
+		return id
+	}
+	return "image:" + o.Image
 }
 
 func jitter(d time.Duration) time.Duration {
@@ -204,65 +236,95 @@ func rejectedTag(r kuberikcomv1alpha1.Release) bool {
 	return ok
 }
 
-// Reconcile runs one sync of a ReleaseSource (design §3, §3a).
+// Reconcile runs one sync of a (deprecated) ReleaseSource.
 func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var rs kuberikcomv1alpha1.ReleaseSource
 	if err := r.Get(ctx, req.NamespacedName, &rs); err != nil {
 		if apierrors.IsNotFound(err) {
-			forgetMetrics(req.Namespace, req.Name)
+			forgetMetrics(kuberikcomv1alpha1.KindReleaseSource, req.Namespace, req.Name)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
-	if !rs.DeletionTimestamp.IsZero() || rs.Spec.Suspend {
-		forgetMetrics(rs.Namespace, rs.Name)
-		if !rs.DeletionTimestamp.IsZero() {
-			r.forgetMem(rs.UID)
+	return r.syncSource(ctx, &rs, syncKind{
+		defaultInterval: defaultInterval,
+		newSource: func(ctx context.Context, reader client.Reader) (source.Source, error) {
+			factory := r.SourceFactory
+			if factory == nil {
+				var ferr error
+				if factory, ferr = source.Lookup("oci"); ferr != nil {
+					return nil, ferr
+				}
+			}
+			return factory(ctx, reader, &rs)
+		},
+		decorate: func(st *kuberikcomv1alpha1.ReleaseSourceStatus, gen int64, now time.Time) {
+			meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(now), Type: kuberikcomv1alpha1.DeprecatedCondition, Status: metav1.ConditionTrue, Reason: "Replaced", Message: "ReleaseSource is deprecated and removed in the next release: use OCIReleaseSource (kind: OCIReleaseSource, the spec.oci fields moved to spec)", ObservedGeneration: gen})
+		},
+	})
+}
+
+// syncKind is what differs between the source kinds in one sync.
+type syncKind struct {
+	// defaultInterval applies when spec.interval is unset (the CRD default
+	// normally fills it).
+	defaultInterval time.Duration
+	// newSource builds the kind's Source from the object; reader is the
+	// uncached reader for secrets and referenced objects.
+	newSource func(ctx context.Context, reader client.Reader) (source.Source, error)
+	// decorate adds kind-specific conditions to the new status (nil: none).
+	decorate func(st *kuberikcomv1alpha1.ReleaseSourceStatus, generation int64, now time.Time)
+	// carryLegacy: on the first build, read firstSeen from the same-named
+	// ReleaseSource's slices (OCIReleaseSource only).
+	carryLegacy bool
+}
+
+// syncSource runs one sync of a source object of any kind (design §3, §3a).
+func (r *ReleaseSourceReconciler) syncSource(ctx context.Context, rs kuberikcomv1alpha1.ReleaseSourceObject, kind syncKind) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	if !rs.GetDeletionTimestamp().IsZero() || rs.SourceSuspend() {
+		forgetMetrics(rs.SourceKind(), rs.GetNamespace(), rs.GetName())
+		if !rs.GetDeletionTimestamp().IsZero() {
+			r.forgetMem(rs.GetUID())
 		}
 		return ctrl.Result{}, nil
 	}
-	defer observeSync(&rs, time.Now())
-	interval := defaultInterval
-	if rs.Spec.Interval != nil {
-		interval = rs.Spec.Interval.Duration
+	defer observeSync(rs, time.Now())
+	interval := kind.defaultInterval
+	if iv := rs.SourceInterval(); iv != nil {
+		interval = iv.Duration
 	}
 	if interval <= 0 {
-		interval = defaultInterval
+		interval = kind.defaultInterval
 	}
 	now := r.now()
-	st := rs.Status.DeepCopy()
-	st.ObservedGeneration = rs.Generation
-	mem := r.memFor(rs.UID)
+	st := rs.SourceStatus().DeepCopy()
+	st.ObservedGeneration = rs.GetGeneration()
+	if kind.decorate != nil {
+		kind.decorate(st, rs.GetGeneration(), now)
+	}
+	mem := r.memFor(rs.GetUID())
 
-	existing, err := r.listSlices(ctx, &rs)
+	existing, err := r.listSlices(ctx, rs)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// The new configuration must build before anything is deleted.
-	factory := r.SourceFactory
-	if factory == nil {
-		var ferr error
-		if factory, ferr = source.Lookup("oci"); ferr != nil {
-			return r.fail(ctx, &rs, st, interval, kuberikcomv1alpha1.ReadyCondition, "ConfigInvalid", ferr.Error())
-		}
-	}
 	var reader client.Reader = r.Client
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
-	src, err := factory(ctx, reader, &rs)
+	src, err := kind.newSource(ctx, reader)
 	if err != nil {
-		r.event(&rs, "Warning", "ConfigInvalid", err.Error())
-		return r.fail(ctx, &rs, st, interval, kuberikcomv1alpha1.ReadyCondition, "ConfigInvalid", err.Error())
+		r.event(rs, "Warning", "ConfigInvalid", err.Error())
+		return r.fail(ctx, rs, st, interval, kuberikcomv1alpha1.ReadyCondition, "ConfigInvalid", err.Error())
 	}
 
 	// Identity change: the catalogue belongs to a different source. Validate
 	// the new one with a real listing first; a broken new config keeps the
 	// old catalogue serving.
-	id := identity(&rs, src)
+	id := identity(rs, src)
 	var pre *source.DiscoverResult
 	for _, s := range existing {
 		old, ok := s.Annotations[IdentityAnnotation]
@@ -273,16 +335,20 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if derr != nil {
 			if mem.blockedID != id {
 				mem.blockedID = id
-				r.event(&rs, "Warning", "IdentityChangeBlocked", fmt.Sprintf("source identity changed from %q to %q but the new source cannot be listed, keeping the old catalogue: %v", old, id, derr))
+				r.event(rs, "Warning", "IdentityChangeBlocked", fmt.Sprintf("source identity changed from %q to %q but the new source cannot be listed, keeping the old catalogue: %v", old, id, derr))
 			}
-			return r.unreachable(ctx, &rs, st, now, interval, true, derr)
+			return r.unreachable(ctx, rs, st, now, interval, true, derr)
 		}
 		pre = &dres
+		// Keep every tag's firstSeen: editing the expression or policy must not
+		// restart anyone's cooldown clock. Merged into any carry already held
+		// (a second identity change mid-rebuild), never replacing it.
+		mem.carry = mergeFirstSeen(mem.carry, firstSeenOf(existing))
 		// Persist the reset before any slice is deleted or written: a rebuild
 		// that dies after its first batch must not leave a stored
 		// backfillComplete=true next to a part-built catalogue.
 		st.Cursor, st.Newest, st.Artifact, st.Count, st.SliceCount, st.OpenSlice, st.BackfillComplete = "", nil, nil, 0, 0, "", false
-		if err := r.persist(ctx, &rs, st); err != nil {
+		if err := r.persist(ctx, rs, st); err != nil {
 			return ctrl.Result{}, err
 		}
 		for i := range existing {
@@ -290,10 +356,21 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				return ctrl.Result{}, err
 			}
 		}
-		r.event(&rs, "Normal", "IdentityChanged", fmt.Sprintf("source identity changed from %q to %q; catalogue rebuilt", old, id))
+		r.event(rs, "Normal", "IdentityChanged", fmt.Sprintf("source identity changed from %q to %q; catalogue rebuilt", old, id))
 		existing = nil
 		mem.backoff, mem.walk = map[string]backoffEntry{}, cat.WalkMemory{}
 		break
+	}
+
+	// First build of an OCIReleaseSource next to the ReleaseSource it replaces:
+	// read (never write) the old slices' firstSeen for the same identity.
+	if kind.carryLegacy && !mem.legacyLoaded && !st.BackfillComplete {
+		legacy, lerr := r.legacyFirstSeen(ctx, rs, id)
+		if lerr != nil {
+			return ctrl.Result{}, lerr
+		}
+		mem.legacyLoaded = true
+		mem.carry = mergeFirstSeen(mem.carry, legacy)
 	}
 
 	// A catalogue that is empty at sync start (first sync, or every slice
@@ -301,7 +378,7 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// so before the first slice is written.
 	if len(existing) == 0 && (st.BackfillComplete || st.Count != 0 || st.SliceCount != 0 || st.OpenSlice != "" || st.Newest != nil) {
 		st.Cursor, st.Newest, st.Artifact, st.Count, st.SliceCount, st.OpenSlice, st.BackfillComplete = "", nil, nil, 0, 0, "", false
-		if err := r.persist(ctx, &rs, st); err != nil {
+		if err := r.persist(ctx, rs, st); err != nil {
 			return ctrl.Result{}, err
 		}
 		mem.walk = cat.WalkMemory{}
@@ -329,36 +406,49 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		dres, derr = src.Discover(ctx, cursor)
 		if derr != nil {
 			log.Info("discover failed", "error", derr.Error())
-			return r.unreachable(ctx, &rs, st, now, interval, len(existing) > 0, derr)
+			return r.unreachable(ctx, rs, st, now, interval, len(existing) > 0, derr)
 		}
 	}
 	if ts, ok := src.(source.TagSkipper); ok {
 		n := ts.SkippedLongTags()
 		if n > 0 && n != mem.lastSkipped {
-			r.event(&rs, "Warning", "TagsSkipped", fmt.Sprintf("%d tags skipped: longer than 128 characters", n))
+			r.event(rs, "Warning", "TagsSkipped", fmt.Sprintf("%d tags skipped: longer than 128 characters", n))
 		}
 		mem.lastSkipped = n
 	}
-	meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SourceReachableCondition, Status: metav1.ConditionTrue, Reason: "Reachable", Message: "source listed", ObservedGeneration: rs.Generation})
+	meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SourceReachableCondition, Status: metav1.ConditionTrue, Reason: "Reachable", Message: "source listed", ObservedGeneration: rs.GetGeneration()})
+	// A valid but empty result next to a non-empty catalogue usually means the
+	// feed changed shape and the filter now matches nothing.
+	if rs.SourceKind() == kuberikcomv1alpha1.KindHTTPReleaseSource && !dres.NotModified {
+		switch {
+		case len(dres.Refs) == 0 && len(catalogue) > 0:
+			if !mem.emptyReported {
+				mem.emptyReported = true
+				r.event(rs, "Warning", "ReleasesEmpty", "the releases expression returned no releases but the catalogue holds some; the feed may have changed shape")
+			}
+		case len(dres.Refs) > 0:
+			mem.emptyReported = false
+		}
+	}
 
 	if dres.NotModified && repairable == 0 && st.BackfillComplete && len(catalogue) > 0 {
-		meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SyncingCondition, Status: metav1.ConditionFalse, Reason: "Idle", Message: "nothing to resolve", ObservedGeneration: rs.Generation})
-		r.setReady(st, rs.Generation, true, "Synced", "catalogue is current")
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SyncingCondition, Status: metav1.ConditionFalse, Reason: "Idle", Message: "nothing to resolve", ObservedGeneration: rs.GetGeneration()})
+		r.setReady(st, rs.GetGeneration(), true, "Synced", "catalogue is current")
 		if st.LastSyncTime == nil || now.Sub(st.LastSyncTime.Time) >= lastSyncWriteEvery {
 			st.LastSyncTime = &metav1.Time{Time: now}
 		}
-		return r.finish(ctx, &rs, st, interval, 0)
+		return r.finish(ctx, rs, st, interval, 0)
 	}
 
 	budget := r.MaxResolvesPerSync
 	if budget <= 0 {
 		budget = defaultResolves
 	}
-	retDays, minCount := retention(&rs)
+	retDays, minCount := retention(rs)
 	resolver := func(ref source.Ref) cat.Resolved {
 		rel, rerr := src.Resolve(ctx, ref)
 		if rerr != nil {
-			resolveErrors.WithLabelValues(sourceKind(&rs), rs.Namespace, rs.Name).Inc()
+			resolveErrors.WithLabelValues(sourceKind(rs), rs.GetNamespace(), rs.GetName()).Inc()
 			log.Info("resolve failed", "tag", ref.Tag, "error", rerr.Error())
 			return cat.Resolved{Release: kuberikcomv1alpha1.Release{Tag: ref.Tag, MetadataUnresolved: true}, Rejected: rerr.Error()}
 		}
@@ -369,7 +459,7 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			}
 		}
 		if rel.MetadataUnresolved {
-			resolveErrors.WithLabelValues(sourceKind(&rs), rs.Namespace, rs.Name).Inc()
+			resolveErrors.WithLabelValues(sourceKind(rs), rs.GetNamespace(), rs.GetName()).Inc()
 		}
 		return out
 	}
@@ -412,7 +502,7 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			rel.Metadata = map[string]string{slicer.RejectedKey: out.Rejected}
 			repairs = append(repairs, rel)
 			delete(mem.backoff, c.Tag)
-			r.event(&rs, "Warning", "MetadataRejected", fmt.Sprintf("%s: %s", c.Tag, out.Rejected))
+			r.event(rs, "Warning", "MetadataRejected", fmt.Sprintf("%s: %s", c.Tag, out.Rejected))
 		case rel.MetadataUnresolved:
 			mem.failed(c.Tag, now)
 		default:
@@ -433,15 +523,16 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		admitBudget = -1 // spent by repairs; 0 would mean unlimited
 	}
 	res := cat.Admit(cat.State{Catalogue: catalogue, BackfillComplete: st.BackfillComplete}, dres.Refs, cat.Config{
-		Less:      src.Less,
-		Resolve:   resolver,
-		Budget:    admitBudget,
-		Days:      retDays,
-		MinCount:  int(minCount),
-		Now:       now,
-		WalkAfter: walkAfter,
-		Held:      func(tag string) bool { return mem.held(tag, now) },
-		Attempts:  func(tag string) int { return mem.backoff[tag].attempts },
+		Less:             src.Less,
+		Resolve:          resolver,
+		Budget:           admitBudget,
+		Days:             retDays,
+		MinCount:         int(minCount),
+		Now:              now,
+		WalkAfter:        walkAfter,
+		CarriedFirstSeen: mem.carry,
+		Held:             func(tag string) bool { return mem.held(tag, now) },
+		Attempts:         func(tag string) int { return mem.backoff[tag].attempts },
 	})
 	for _, tag := range res.Transient {
 		mem.failed(tag, now)
@@ -455,19 +546,21 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		if !mem.unresolvable[tag] {
 			mem.unresolvable[tag] = true
-			r.event(&rs, "Warning", "TagUnresolvable", fmt.Sprintf("%s: metadata could not be resolved after %d attempts; excluded from the backfilled catalogue", tag, cat.MaxAttempts))
+			r.event(rs, "Warning", "TagUnresolvable", fmt.Sprintf("%s: metadata could not be resolved after %d attempts; excluded from the backfilled catalogue", tag, cat.MaxAttempts))
 		}
 	}
 	for _, rj := range res.Rejections {
-		r.event(&rs, "Warning", "MetadataRejected", fmt.Sprintf("%s: %s", rj.Tag, rj.Reason))
+		r.event(rs, "Warning", "MetadataRejected", fmt.Sprintf("%s: %s", rj.Tag, rj.Reason))
 	}
 	leftover := res.Leftover + repairLeft
 
 	// 4. Plan and apply.
 	cfg := slicer.Config{
-		Namespace:     rs.Namespace,
-		Source:        rs.Name,
-		Owner:         *metav1.NewControllerRef(&rs, kuberikcomv1alpha1.GroupVersion.WithKind("ReleaseSource")),
+		Namespace:     rs.GetNamespace(),
+		Source:        rs.GetName(),
+		Owner:         *metav1.NewControllerRef(rs, kuberikcomv1alpha1.GroupVersion.WithKind(rs.SourceKind())),
+		KindLetter:    kuberikcomv1alpha1.SliceKindLetter(rs.SourceKind()),
+		Kind:          kuberikcomv1alpha1.SliceKindLabelValue(rs.SourceKind()),
 		Annotations:   map[string]string{IdentityAnnotation: id},
 		NextIndex:     st.NextSliceIndex,
 		Now:           now,
@@ -479,22 +572,22 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	plan := slicer.Compute(slicer.Input{Existing: existing, New: res.Admitted, Repairs: repairs}, cfg)
 	for _, tag := range plan.RepairsRejected {
 		delete(mem.backoff, tag)
-		r.event(&rs, "Warning", "MetadataRejected", fmt.Sprintf("%s: resolved metadata would grow its slice over the size limit", tag))
+		r.event(rs, "Warning", "MetadataRejected", fmt.Sprintf("%s: resolved metadata would grow its slice over the size limit", tag))
 	}
 	if err := slicer.CheckSequences(plan.Final); err != nil {
 		// Surface the refusal: Ready=False, one Warning on the transition,
 		// nothing written. Retry soon (a stale list can clear on its own).
 		if c := meta.FindStatusCondition(st.Conditions, kuberikcomv1alpha1.ReadyCondition); c == nil || c.Reason != "SequenceCollision" {
-			r.event(&rs, "Warning", "SequenceCollision", err.Error())
+			r.event(rs, "Warning", "SequenceCollision", err.Error())
 		}
-		r.setReady(st, rs.Generation, false, "SequenceCollision", "refusing to write: "+err.Error())
+		r.setReady(st, rs.GetGeneration(), false, "SequenceCollision", "refusing to write: "+err.Error())
 		retry := interval
 		if retry > time.Minute {
 			retry = time.Minute
 		}
-		return r.finish(ctx, &rs, st, interval, retry)
+		return r.finish(ctx, rs, st, interval, retry)
 	}
-	if conflict, err := r.apply(ctx, rs.Namespace, plan); err != nil {
+	if conflict, err := r.apply(ctx, rs.GetNamespace(), plan); err != nil {
 		return ctrl.Result{}, err
 	} else if conflict {
 		return ctrl.Result{RequeueAfter: syncingRequeue}, nil
@@ -509,8 +602,8 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	mem.walk = mem.walk.Next(walkAfter, res, newMin)
 	st.Count = int32(len(final))
-	releasesGauge.WithLabelValues(sourceKind(&rs), rs.Namespace, rs.Name).Set(float64(len(final)))
-	slicesGauge.WithLabelValues(sourceKind(&rs), rs.Namespace, rs.Name).Set(float64(len(plan.Final)))
+	releasesGauge.WithLabelValues(sourceKind(rs), rs.GetNamespace(), rs.GetName()).Set(float64(len(final)))
+	slicesGauge.WithLabelValues(sourceKind(rs), rs.GetNamespace(), rs.GetName()).Set(float64(len(plan.Final)))
 	st.SliceCount = int32(len(plan.Final))
 	st.OpenSlice = ""
 	for _, s := range plan.Final {
@@ -542,22 +635,25 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			ref.Revision = *newest.Revision
 		}
 		st.Newest = ref
-		r.setRevisionFound(&rs, st, newest, prevTag)
+		r.setRevisionFound(rs, st, newest, prevTag)
 	}
 	pending := leftover > 0 || res.Waiting
 	if !pending {
 		st.Cursor = dres.Cursor
+		if res.BackfillComplete {
+			mem.carry = nil
+		}
 	}
 	if pending {
 		reason, msg := "ResolveBudget", fmt.Sprintf("%d tags left to resolve", leftover)
 		if res.Waiting && leftover == 0 {
 			reason, msg = "Backoff", "waiting to retry a tag that failed to resolve"
 		}
-		meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SyncingCondition, Status: metav1.ConditionTrue, Reason: reason, Message: msg, ObservedGeneration: rs.Generation})
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SyncingCondition, Status: metav1.ConditionTrue, Reason: reason, Message: msg, ObservedGeneration: rs.GetGeneration()})
 	} else {
-		meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SyncingCondition, Status: metav1.ConditionFalse, Reason: "Idle", Message: "nothing to resolve", ObservedGeneration: rs.Generation})
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SyncingCondition, Status: metav1.ConditionFalse, Reason: "Idle", Message: "nothing to resolve", ObservedGeneration: rs.GetGeneration()})
 	}
-	r.setReady(st, rs.Generation, true, "Synced", "catalogue is current")
+	r.setReady(st, rs.GetGeneration(), true, "Synced", "catalogue is current")
 	if !plan.Empty() || st.LastSyncTime == nil || now.Sub(st.LastSyncTime.Time) >= lastSyncWriteEvery {
 		st.LastSyncTime = &metav1.Time{Time: now}
 	}
@@ -566,7 +662,7 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// otherwise at the soonest retry of a backed-off tag, never sooner than
 	// 1 s and never later than the interval.
 	if leftover > 0 && (len(res.Admitted) > 0 || len(repairs) > 0) {
-		return r.finish(ctx, &rs, st, interval, syncingRequeue)
+		return r.finish(ctx, rs, st, interval, syncingRequeue)
 	}
 	var soonest time.Time
 	for _, c := range final {
@@ -587,37 +683,95 @@ func (r *ReleaseSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			d = time.Second
 		}
 		if d < interval {
-			return r.finish(ctx, &rs, st, interval, d)
+			return r.finish(ctx, rs, st, interval, d)
 		}
 	}
-	return r.finish(ctx, &rs, st, interval, 0)
+	return r.finish(ctx, rs, st, interval, 0)
 }
 
-func retention(rs *kuberikcomv1alpha1.ReleaseSource) (days int32, minCount int32) {
+func retention(rs kuberikcomv1alpha1.ReleaseSourceObject) (days int32, minCount int32) {
 	days, minCount = 7, 30
-	if rs.Spec.Retention.Days != nil {
-		days = *rs.Spec.Retention.Days
+	ret := rs.SourceRetention()
+	if ret.Days != nil {
+		days = *ret.Days
 	}
-	if rs.Spec.Retention.MinCount != nil {
-		minCount = *rs.Spec.Retention.MinCount
+	if ret.MinCount != nil {
+		minCount = *ret.MinCount
 	}
 	return
 }
 
-// listSlices reads the source's slices through the uncached API reader (a
-// handful of objects): admission numbers sequences from the truth, not from an
-// informer that may not have seen the previous write yet.
-func (r *ReleaseSourceReconciler) listSlices(ctx context.Context, rs *kuberikcomv1alpha1.ReleaseSource) ([]kuberikcomv1alpha1.ReleaseSlice, error) {
+// firstSeenOf is the tag -> firstSeen map of a set of slices.
+func firstSeenOf(slices []kuberikcomv1alpha1.ReleaseSlice) map[string]time.Time {
+	out := map[string]time.Time{}
+	for _, c := range slicer.Merge(slices) {
+		if !c.FirstSeen.IsZero() {
+			out[c.Tag] = c.FirstSeen.Time
+		}
+	}
+	return out
+}
+
+// mergeFirstSeen adds b to a; an entry already in a (older knowledge) wins.
+func mergeFirstSeen(a, b map[string]time.Time) map[string]time.Time {
+	if a == nil {
+		a = map[string]time.Time{}
+	}
+	for k, v := range b {
+		if _, ok := a[k]; !ok {
+			a[k] = v
+		}
+	}
+	return a
+}
+
+// legacyFirstSeen reads, without writing or owning anything, firstSeen of the
+// tags in the same-named deprecated ReleaseSource's slices, when their identity
+// is the one this source builds. It is what keeps cooldown ages across the
+// rename to OCIReleaseSource (the two-step rename keeps the old slices around
+// until this source reports backfillComplete).
+func (r *ReleaseSourceReconciler) legacyFirstSeen(ctx context.Context, rs kuberikcomv1alpha1.ReleaseSourceObject, id string) (map[string]time.Time, error) {
 	var reader client.Reader = r.Client
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
 	var list kuberikcomv1alpha1.ReleaseSliceList
-	if err := reader.List(ctx, &list, client.InNamespace(rs.Namespace), client.MatchingLabels{kuberikcomv1alpha1.ReleaseSourceLabel: rs.Name}); err != nil {
+	if err := reader.List(ctx, &list, client.InNamespace(rs.GetNamespace()), client.MatchingLabels{kuberikcomv1alpha1.ReleaseSourceLabel: rs.GetName()}); err != nil {
 		return nil, err
 	}
+	var old []kuberikcomv1alpha1.ReleaseSlice
+	for _, s := range list.Items {
+		if _, kinded := s.Labels[kuberikcomv1alpha1.ReleaseSourceKindLabel]; kinded || s.Source != rs.GetName() || s.Annotations[IdentityAnnotation] != id {
+			continue
+		}
+		if o := metav1.GetControllerOf(&s); o == nil || o.Kind != kuberikcomv1alpha1.KindReleaseSource {
+			continue
+		}
+		old = append(old, s)
+	}
+	return firstSeenOf(old), nil
+}
+
+// listSlices reads the source's slices through the uncached API reader (a
+// handful of objects): admission numbers sequences from the truth, not from an
+// informer that may not have seen the previous write yet.
+func (r *ReleaseSourceReconciler) listSlices(ctx context.Context, rs kuberikcomv1alpha1.ReleaseSourceObject) ([]kuberikcomv1alpha1.ReleaseSlice, error) {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var list kuberikcomv1alpha1.ReleaseSliceList
+	if err := reader.List(ctx, &list, client.InNamespace(rs.GetNamespace()), client.MatchingLabels{kuberikcomv1alpha1.ReleaseSourceLabel: rs.GetName()}); err != nil {
+		return nil, err
+	}
+	// Select by name only and filter the kind in memory: a selector cannot say
+	// "equal or absent" (the deprecated ReleaseSource writes no kind label).
+	wantKind := kuberikcomv1alpha1.SliceKindLabelValue(rs.SourceKind())
 	var out []kuberikcomv1alpha1.ReleaseSlice
 	for _, s := range list.Items {
+		if s.Labels[kuberikcomv1alpha1.ReleaseSourceKindLabel] != wantKind {
+			continue
+		}
 		if metav1.IsControlledBy(&s, rs) {
 			out = append(out, s)
 		}
@@ -661,11 +815,11 @@ func (r *ReleaseSourceReconciler) apply(ctx context.Context, ns string, p slicer
 // waves skip it, so the condition and a Warning Event (once per newest tag)
 // say which tag and what to add. An unresolved newest release is left alone:
 // its metadata is not known yet.
-func (r *ReleaseSourceReconciler) setRevisionFound(rs *kuberikcomv1alpha1.ReleaseSource, st *kuberikcomv1alpha1.ReleaseSourceStatus, newest kuberikcomv1alpha1.Release, prevTag string) {
+func (r *ReleaseSourceReconciler) setRevisionFound(rs kuberikcomv1alpha1.ReleaseSourceObject, st *kuberikcomv1alpha1.ReleaseSourceStatus, newest kuberikcomv1alpha1.Release, prevTag string) {
 	if newest.MetadataUnresolved {
 		return
 	}
-	cond := metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.RevisionFoundCondition, ObservedGeneration: rs.Generation}
+	cond := metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.RevisionFoundCondition, ObservedGeneration: rs.GetGeneration()}
 	if newest.Revision != nil {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "Found", fmt.Sprintf("newest release %s has revision %s", newest.Tag, *newest.Revision)
 	} else {
@@ -689,19 +843,19 @@ func (r *ReleaseSourceReconciler) setReady(st *kuberikcomv1alpha1.ReleaseSourceS
 
 // persist writes status now (rebuild start) so later slice writes are never
 // ahead of the stored progress. A failure, a conflict included, is returned.
-func (r *ReleaseSourceReconciler) persist(ctx context.Context, rs *kuberikcomv1alpha1.ReleaseSource, st *kuberikcomv1alpha1.ReleaseSourceStatus) error {
-	if apiequality.Semantic.DeepEqual(rs.Status, *st) {
+func (r *ReleaseSourceReconciler) persist(ctx context.Context, rs kuberikcomv1alpha1.ReleaseSourceObject, st *kuberikcomv1alpha1.ReleaseSourceStatus) error {
+	if apiequality.Semantic.DeepEqual(*rs.SourceStatus(), *st) {
 		return nil
 	}
-	rs.Status = *st.DeepCopy()
-	return r.Status().Update(ctx, rs)
+	*rs.SourceStatus() = *st.DeepCopy()
+	return r.Status().Update(ctx, rs.(client.Object))
 }
 
 // finish writes status only if it changed and schedules the next sync.
-func (r *ReleaseSourceReconciler) finish(ctx context.Context, rs *kuberikcomv1alpha1.ReleaseSource, st *kuberikcomv1alpha1.ReleaseSourceStatus, interval, requeue time.Duration) (ctrl.Result, error) {
-	if !apiequality.Semantic.DeepEqual(rs.Status, *st) {
-		rs.Status = *st
-		if err := r.Status().Update(ctx, rs); err != nil {
+func (r *ReleaseSourceReconciler) finish(ctx context.Context, rs kuberikcomv1alpha1.ReleaseSourceObject, st *kuberikcomv1alpha1.ReleaseSourceStatus, interval, requeue time.Duration) (ctrl.Result, error) {
+	if !apiequality.Semantic.DeepEqual(*rs.SourceStatus(), *st) {
+		*rs.SourceStatus() = *st
+		if err := r.Status().Update(ctx, rs.(client.Object)); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -712,22 +866,34 @@ func (r *ReleaseSourceReconciler) finish(ctx context.Context, rs *kuberikcomv1al
 }
 
 // fail records bad config: Ready=False, no slice writes.
-func (r *ReleaseSourceReconciler) fail(ctx context.Context, rs *kuberikcomv1alpha1.ReleaseSource, st *kuberikcomv1alpha1.ReleaseSourceStatus, interval time.Duration, _ string, reason, msg string) (ctrl.Result, error) {
-	r.setReady(st, rs.Generation, false, reason, msg)
+func (r *ReleaseSourceReconciler) fail(ctx context.Context, rs kuberikcomv1alpha1.ReleaseSourceObject, st *kuberikcomv1alpha1.ReleaseSourceStatus, interval time.Duration, _ string, reason, msg string) (ctrl.Result, error) {
+	r.setReady(st, rs.GetGeneration(), false, reason, msg)
 	return r.finish(ctx, rs, st, interval, 0)
 }
 
 // unreachable keeps the catalogue. Ready stays True (reason Stale) until
 // 3 x interval after the first failure, then goes False. The failure start is
-// the SourceReachable condition's transition time, which is write-free.
-func (r *ReleaseSourceReconciler) unreachable(ctx context.Context, rs *kuberikcomv1alpha1.ReleaseSource, st *kuberikcomv1alpha1.ReleaseSourceStatus, now time.Time, interval time.Duration, haveCatalogue bool, derr error) (ctrl.Result, error) {
-	meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SourceReachableCondition, Status: metav1.ConditionFalse, Reason: "Unreachable", Message: derr.Error(), ObservedGeneration: rs.Generation})
+// the SourceReachable condition's transition time, which is write-free. The
+// reason is the source's own (Unreachable, ExpressionFailed, InvalidReleases,
+// ...), so a feed that answers but no longer fits its expression reads as what
+// it is.
+func (r *ReleaseSourceReconciler) unreachable(ctx context.Context, rs kuberikcomv1alpha1.ReleaseSourceObject, st *kuberikcomv1alpha1.ReleaseSourceStatus, now time.Time, interval time.Duration, haveCatalogue bool, derr error) (ctrl.Result, error) {
+	reason := source.ReasonOf(derr)
+	meta.SetStatusCondition(&st.Conditions, metav1.Condition{LastTransitionTime: metav1.NewTime(r.now()), Type: kuberikcomv1alpha1.SourceReachableCondition, Status: metav1.ConditionFalse, Reason: reason, Message: derr.Error(), ObservedGeneration: rs.GetGeneration()})
 	c := meta.FindStatusCondition(st.Conditions, kuberikcomv1alpha1.SourceReachableCondition)
 	since := c.LastTransitionTime.Time
 	if haveCatalogue && now.Sub(since) < 3*interval {
-		r.setReady(st, rs.Generation, true, "Stale", "source unreachable; serving the last catalogue")
+		msg := "source unreachable; serving the last catalogue"
+		if reason != source.UnreachableReason {
+			msg = fmt.Sprintf("last sync failed (%s); serving the last catalogue", reason)
+		}
+		r.setReady(st, rs.GetGeneration(), true, "Stale", msg)
 	} else {
-		r.setReady(st, rs.Generation, false, "SourceUnreachable", derr.Error())
+		readyReason := reason
+		if reason == source.UnreachableReason {
+			readyReason = "SourceUnreachable"
+		}
+		r.setReady(st, rs.GetGeneration(), false, readyReason, derr.Error())
 	}
 	return r.finish(ctx, rs, st, interval, 0)
 }
@@ -736,6 +902,12 @@ func (r *ReleaseSourceReconciler) unreachable(ctx context.Context, rs *kuberikco
 // watched for deletion only: a deleted slice must be re-filled, while our own
 // creates and updates must not trigger a registry listing.
 func (r *ReleaseSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return r.setupKind(mgr, &kuberikcomv1alpha1.ReleaseSource{}, "releasesource", r)
+}
+
+// setupKind registers one controller for a source kind on the manager. Each
+// kind has its own controller and workers.
+func (r *ReleaseSourceReconciler) setupKind(mgr ctrl.Manager, forObj client.Object, name string, rec reconcile.Reconciler) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("release-controller") //nolint:staticcheck // SA1019: Recorder is a record.EventRecorder; moving to the events.k8s.io API also changes the RBAC the chart grants
 	}
@@ -750,11 +922,11 @@ func (r *ReleaseSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		conc = 1
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&kuberikcomv1alpha1.ReleaseSource{}, builder.WithPredicates(sourceChangedPredicate())).
+		For(forObj, builder.WithPredicates(sourceChangedPredicate())).
 		Owns(&kuberikcomv1alpha1.ReleaseSlice{}, builder.WithPredicates(deleteOnly)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: conc}).
-		Named("releasesource").
-		Complete(r)
+		Named(name).
+		Complete(rec)
 }
 
 // sourceChangedPredicate lets spec (generation) and annotation changes of a

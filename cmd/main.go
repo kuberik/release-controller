@@ -37,6 +37,7 @@ import (
 
 	kuberikcomv1alpha1 "github.com/kuberik/release-controller/api/v1alpha1"
 	"github.com/kuberik/release-controller/internal/controller"
+	"github.com/kuberik/release-controller/internal/source/http"
 	"github.com/kuberik/release-controller/internal/source/oci"
 	// +kubebuilder:scaffold:imports
 )
@@ -92,7 +93,19 @@ func main() {
 		"Encoded size at which a ReleaseSlice is sealed early.")
 	flag.IntVar(&maxResolvesPerSync, "max-resolves-per-sync", 50,
 		"Maximum tag metadata resolutions per sync of one ReleaseSource.")
-	flag.IntVar(&concurrent, "concurrent", 4, "Maximum concurrent ReleaseSource reconciles.")
+	flag.IntVar(&concurrent, "concurrent", 4, "Maximum concurrent reconciles of each source kind (every kind has its own workers).")
+	var httpMaxBytes int64
+	var httpCostLimit uint64
+	var httpMaxFetches int
+	var httpAllowedCIDRs string
+	flag.Int64Var(&httpMaxBytes, "http-max-response-bytes", 4<<20,
+		"HTTPReleaseSource: largest response body read, after decompression.")
+	flag.Uint64Var(&httpCostLimit, "http-cel-cost-limit", 1_000_000,
+		"HTTPReleaseSource: CEL cost limit of one evaluation of the releases expression.")
+	flag.IntVar(&httpMaxFetches, "http-max-concurrent-fetches", 2,
+		"HTTPReleaseSource: fetches in flight at once (bounds memory).")
+	flag.StringVar(&httpAllowedCIDRs, "http-allowed-cidrs", "",
+		"HTTPReleaseSource: comma-separated CIDRs of internal ranges feeds may live in. Private ranges are refused otherwise; loopback, link-local and cloud metadata addresses are never allowed.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -100,6 +113,16 @@ func main() {
 		setupLog.Error(nil, "--max-releases-per-slice must be between 1 and 1000", "value", maxReleasesPerSlice)
 		os.Exit(1)
 	}
+	if httpMaxBytes < 1 || httpCostLimit < 1 || httpMaxFetches < 1 {
+		setupLog.Error(nil, "--http-max-response-bytes, --http-cel-cost-limit and --http-max-concurrent-fetches must be positive")
+		os.Exit(1)
+	}
+	allowedCIDRs, err := http.ParseCIDRs(httpAllowedCIDRs)
+	if err != nil {
+		setupLog.Error(err, "invalid --http-allowed-cidrs")
+		os.Exit(1)
+	}
+	http.Configure(http.Limits{MaxResponseBytes: httpMaxBytes, CELCostLimit: httpCostLimit, MaxConcurrentFetches: httpMaxFetches, AllowedCIDRs: allowedCIDRs})
 	if maxSliceBytes < 1 || maxResolvesPerSync < 1 || concurrent < 1 {
 		setupLog.Error(nil, "--max-slice-bytes, --max-resolves-per-sync and --concurrent must be positive")
 		os.Exit(1)
@@ -199,7 +222,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.ReleaseSourceReconciler{
+	core := &controller.ReleaseSourceReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),
@@ -208,21 +231,17 @@ func main() {
 		MaxSliceBytes:           maxSliceBytes,
 		MaxResolvesPerSync:      maxResolvesPerSync,
 		MaxConcurrentReconciles: concurrent,
-	}).SetupWithManager(mgr); err != nil {
+	}
+	// The deprecated ReleaseSource is reconciled for one more release.
+	if err := core.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ReleaseSource")
 		os.Exit(1)
 	}
-	if err := (&controller.OCIReleaseSourceReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
+	if err := (&controller.OCIReleaseSourceReconciler{Core: core}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "OCIReleaseSource")
 		os.Exit(1)
 	}
-	if err := (&controller.HTTPReleaseSourceReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
+	if err := (&controller.HTTPReleaseSourceReconciler{Core: core}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "HTTPReleaseSource")
 		os.Exit(1)
 	}
