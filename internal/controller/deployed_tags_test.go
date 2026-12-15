@@ -88,7 +88,7 @@ func (f forbiddenRollouts) List(ctx context.Context, l client.ObjectList, opts .
 
 func rolloutHistory(name, ns string, ref map[string]any, tags ...string) *unstructured.Unstructured {
 	u := rollout(name, ns, ref, "")
-	var hist []any
+	hist := make([]any, 0, len(tags))
 	for _, t := range tags {
 		hist = append(hist, map[string]any{"version": map[string]any{"tag": t}})
 	}

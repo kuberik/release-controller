@@ -94,7 +94,8 @@ func main() {
 		"Encoded size at which a ReleaseSlice is sealed early.")
 	flag.IntVar(&maxResolvesPerSync, "max-resolves-per-sync", 50,
 		"Maximum tag metadata resolutions per sync of one ReleaseSource.")
-	flag.IntVar(&concurrent, "concurrent", 4, "Maximum concurrent reconciles of each source kind (every kind has its own workers).")
+	flag.IntVar(&concurrent, "concurrent", 4,
+		"Maximum concurrent reconciles of each source kind (every kind has its own workers).")
 	var httpMaxBytes int64
 	var httpCostLimit uint64
 	var httpMaxFetches int
@@ -106,7 +107,8 @@ func main() {
 	flag.IntVar(&httpMaxFetches, "http-max-concurrent-fetches", 2,
 		"HTTPReleaseSource: fetches in flight at once (bounds memory).")
 	flag.StringVar(&httpAllowedCIDRs, "http-allowed-cidrs", "",
-		"HTTPReleaseSource: comma-separated CIDRs of internal ranges feeds may live in. Private ranges are refused otherwise; loopback, link-local and cloud metadata addresses are never allowed.")
+		"HTTPReleaseSource: comma-separated CIDRs of internal ranges feeds may live in. "+
+			"Private ranges are refused otherwise; loopback, link-local and cloud metadata addresses are never allowed.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -115,7 +117,8 @@ func main() {
 		os.Exit(1)
 	}
 	if httpMaxBytes < 1 || httpCostLimit < 1 || httpMaxFetches < 1 {
-		setupLog.Error(nil, "--http-max-response-bytes, --http-cel-cost-limit and --http-max-concurrent-fetches must be positive")
+		setupLog.Error(nil,
+			"--http-max-response-bytes, --http-cel-cost-limit and --http-max-concurrent-fetches must be positive")
 		os.Exit(1)
 	}
 	allowedCIDRs, err := http.ParseCIDRs(httpAllowedCIDRs)
@@ -123,7 +126,10 @@ func main() {
 		setupLog.Error(err, "invalid --http-allowed-cidrs")
 		os.Exit(1)
 	}
-	http.Configure(http.Limits{MaxResponseBytes: httpMaxBytes, CELCostLimit: httpCostLimit, MaxConcurrentFetches: httpMaxFetches, AllowedCIDRs: allowedCIDRs})
+	http.Configure(http.Limits{
+		MaxResponseBytes: httpMaxBytes, CELCostLimit: httpCostLimit,
+		MaxConcurrentFetches: httpMaxFetches, AllowedCIDRs: allowedCIDRs,
+	})
 	if maxSliceBytes < 1 || maxResolvesPerSync < 1 || concurrent < 1 {
 		setupLog.Error(nil, "--max-slice-bytes, --max-resolves-per-sync and --concurrent must be positive")
 		os.Exit(1)

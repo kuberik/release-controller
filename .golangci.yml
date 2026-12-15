@@ -55,11 +55,15 @@ linters:
       - linters:
           - gocyclo
         path: internal/catalogue/catalogue.go
-        text: "of func `Admit` is high"
+        text: "of func `(Admit|admit)` is high"
       - linters:
           - gocyclo
         path: internal/controller/releasesource_controller.go
-        text: "of func `\\(\\*ReleaseSourceReconciler\\)\\.Reconcile` is high"
+        text: "of func `\\(\\*ReleaseSourceReconciler\\)\\.(Reconcile|syncSource)` is high"
+      - linters:
+          - gocyclo
+        path: internal/source/http/eval.go
+        text: "of func `parseRelease` is high"
       - linters:
           - gocyclo
         path: internal/slicer/slicer.go

@@ -58,13 +58,13 @@ var (
 func New(cfg Config) (*Source, error) {
 	lim, sem := limitsAndSem()
 	u, err := url.Parse(cfg.URL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	if err != nil || (u.Scheme != schemeHTTPS && u.Scheme != schemeHTTP) || u.Host == "" {
 		return nil, errors.New("http: url must be an http(s) URL")
 	}
 	if u.User != nil {
 		return nil, errors.New("http: url must not carry user:password@ (use secretRef)")
 	}
-	if u.Scheme == "http" && !cfg.Insecure {
+	if u.Scheme == schemeHTTP && !cfg.Insecure {
 		return nil, errors.New("http: http:// needs insecure: true")
 	}
 	pol, err := newPolicy(cfg.Policy)

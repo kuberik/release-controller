@@ -49,8 +49,7 @@ var reservedMetadataPrefixes = []string{"kuberik.com/", "com.kuberik."}
 
 // program is a compiled releases expression.
 type program struct {
-	prg  cel.Program
-	cost uint64
+	prg cel.Program
 }
 
 // compile builds the CEL environment (variable body, strings, lists, math,

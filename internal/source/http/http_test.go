@@ -43,9 +43,9 @@ func allowLoopback(t *testing.T) {
 	addrCheck = func(netip.Addr, []netip.Prefix) error { return nil }
 }
 
-func newSource(t *testing.T, url, expr string, pol *v1alpha1.OrderPolicy) *Source {
+func newSource(t *testing.T, feedURL, expr string, pol *v1alpha1.OrderPolicy) *Source {
 	t.Helper()
-	s, err := New(Config{URL: url, Insecure: strings.HasPrefix(url, "http://"), Timeout: 5 * time.Second, Expression: expr, Policy: pol})
+	s, err := New(Config{URL: feedURL, Insecure: strings.HasPrefix(feedURL, "http://"), Timeout: 5 * time.Second, Expression: expr, Policy: pol})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,9 +191,9 @@ func TestResponseLimitsAndStatus(t *testing.T) {
 func TestMessagesRedactTheQuery(t *testing.T) {
 	allowLoopback(t)
 	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {}))
-	url := srv.URL + "/feed?token=SUPERSECRET"
+	feedURL := srv.URL + "/feed?token=SUPERSECRET"
 	srv.Close() // connection refused: Go's url.Error prints the full URL
-	_, err := newSource(t, url, `[]`, &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}}).Discover(context.Background(), "")
+	_, err := newSource(t, feedURL, `[]`, &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}}).Discover(context.Background(), "")
 	if err == nil {
 		t.Fatal("want an error")
 	}
@@ -204,7 +204,7 @@ func TestMessagesRedactTheQuery(t *testing.T) {
 		t.Fatalf("want the redacted URL in the message: %v", err)
 	}
 	// identity never carries the URL
-	s := newSource(t, url, `[]`, &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}})
+	s := newSource(t, feedURL, `[]`, &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}})
 	if strings.Contains(s.Identity(), "SUPERSECRET") || len(s.Identity()) != 64 {
 		t.Fatalf("identity: %q", s.Identity())
 	}
@@ -500,7 +500,7 @@ func TestOutputValidation(t *testing.T) {
 }
 
 func jsonMap(m map[string]string) string {
-	var parts []string
+	parts := make([]string, 0, len(m))
 	for k, v := range m {
 		parts = append(parts, fmt.Sprintf("%q: %q", k, v))
 	}
@@ -682,7 +682,7 @@ func withProxy(t *testing.T, proxy string, dns map[string][]string) {
 	}
 	proxyFunc = func(*nethttp.Request) (*url.URL, error) { return pu, nil }
 	lookupIP = func(_ context.Context, host string) ([]netip.Addr, error) {
-		var out []netip.Addr
+		out := make([]netip.Addr, 0, len(dns[host]))
 		for _, a := range dns[host] {
 			out = append(out, netip.MustParseAddr(a))
 		}

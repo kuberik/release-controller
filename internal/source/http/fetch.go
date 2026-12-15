@@ -246,13 +246,13 @@ func (f *fetcher) get(ctx context.Context, etag string) (fetched, error) {
 				return fetched{}, fmt.Errorf("GET %s: stopped after %d redirects", redactURL(first), maxRedirects)
 			}
 			next := loc
-			if next.Scheme != "http" && next.Scheme != "https" {
+			if next.Scheme != schemeHTTP && next.Scheme != schemeHTTPS {
 				return fetched{}, fmt.Errorf("GET %s: redirect to %q refused (only http and https)", redactURL(u), next.Scheme)
 			}
-			if u.Scheme == "https" && next.Scheme == "http" {
+			if u.Scheme == schemeHTTPS && next.Scheme == schemeHTTP {
 				return fetched{}, fmt.Errorf("GET %s: redirect from https to http refused (%s)", redactURL(u), redactURL(next))
 			}
-			if next.Scheme == "http" && !f.insecure {
+			if next.Scheme == schemeHTTP && !f.insecure {
 				return fetched{}, fmt.Errorf("GET %s: redirect to http %s refused (the source is not insecure)", redactURL(u), redactURL(next))
 			}
 			next.User = nil
@@ -265,7 +265,7 @@ func (f *fetcher) get(ctx context.Context, etag string) (fetched, error) {
 			}
 			return fetched{notModified: true}, nil
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode/100 != 2 {
 			return fetched{}, fmt.Errorf("GET %s: unexpected status %s", redactURL(u), resp.Status)
 		}

@@ -458,7 +458,7 @@ func TestBackfillRunMinKeepsTheOldestCreation(t *testing.T) {
 // A listing that carries the full release (Partial) costs no resolve budget.
 func TestPartialRefsSkipTheBudget(t *testing.T) {
 	r := newReg(40)
-	var refs []source.Ref
+	refs := make([]source.Ref, 0, len(r.refs()))
 	for _, ref := range r.refs() {
 		rel := source.Release{Tag: ref.Tag, Created: metav1.NewTime(r.created[ref.Tag])}
 		refs = append(refs, source.Ref{Tag: ref.Tag, Partial: &rel})

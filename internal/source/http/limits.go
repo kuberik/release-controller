@@ -89,3 +89,13 @@ func formatBytes(n int64) string {
 	}
 	return fmt.Sprintf("%d bytes", n)
 }
+
+const (
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+)
+
+const (
+	kindSemver    = "semver"
+	kindNumerical = "numerical"
+)

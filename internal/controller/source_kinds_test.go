@@ -157,8 +157,9 @@ var _ = Describe("Source kinds (OCIReleaseSource, HTTPReleaseSource)", func() {
 		return l.Items
 	}
 	sliceNames := func() []string {
-		var out []string
-		for _, s := range allSlices() {
+		slices := allSlices()
+		out := make([]string, 0, len(slices))
+		for _, s := range slices {
 			out = append(out, s.Name)
 		}
 		return out
@@ -380,7 +381,6 @@ var _ = Describe("Source kinds (OCIReleaseSource, HTTPReleaseSource)", func() {
 		})
 
 		for _, reason := range []string{"ExpressionFailed", "ExpressionTooCostly", "InvalidReleases", "ResponseTooLarge"} {
-			reason := reason
 			It(fmt.Sprintf("%s keeps serving the last catalogue (Stale, with the real reason) and ends in Ready=False", reason), func() {
 				createHTTP(nil)
 				feed.set("1.30", "1.31")

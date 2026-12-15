@@ -80,7 +80,7 @@ func (r *ReleaseSourceReconciler) deployedTags(ctx context.Context, rs kuberikco
 	}
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(rolloutGVK.GroupVersion().WithKind("RolloutList"))
-	if err := r.Client.List(ctx, list, client.InNamespace(rs.GetNamespace())); err != nil {
+	if err := r.List(ctx, list, client.InNamespace(rs.GetNamespace())); err != nil {
 		if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
 			return nil, nil
 		}
