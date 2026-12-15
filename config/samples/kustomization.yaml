@@ -2,4 +2,6 @@
 resources:
 - v1alpha1_releasesource.yaml
 - v1alpha1_releaseslice.yaml
+- v1alpha1_ocireleasesource.yaml
+- v1alpha1_httpreleasesource.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

@@ -22,3 +22,4 @@ resources:
 # (aggregate-to-edit). ReleaseSlice is never user-writable.
 - release_reader_role.yaml
 - release_editor_role.yaml
+- release_http_source_editor_role.yaml

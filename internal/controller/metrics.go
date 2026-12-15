@@ -45,19 +45,19 @@ func init() {
 	metrics.Registry.MustRegister(syncDuration, releasesGauge, slicesGauge, resolveErrors)
 }
 
-func sourceKind(rs *kuberikcomv1alpha1.ReleaseSource) string {
-	if rs.Spec.OCI != nil {
-		return "oci"
-	}
-	return "unknown"
-}
+// sourceKind is the kind label value: the Kubernetes kind of the source
+// (ReleaseSource, OCIReleaseSource, HTTPReleaseSource). A migrating setup has a
+// ReleaseSource and an OCIReleaseSource of the same name; the kind keeps their
+// series apart.
+func sourceKind(rs kuberikcomv1alpha1.ReleaseSourceObject) string { return rs.SourceKind() }
 
-func observeSync(rs *kuberikcomv1alpha1.ReleaseSource, start time.Time) {
+func observeSync(rs kuberikcomv1alpha1.ReleaseSourceObject, start time.Time) {
 	syncDuration.WithLabelValues(sourceKind(rs)).Observe(time.Since(start).Seconds())
 }
 
-func forgetMetrics(ns, name string) {
-	releasesGauge.DeletePartialMatch(map[string]string{labelNamespace: ns, labelName: name})
-	slicesGauge.DeletePartialMatch(map[string]string{labelNamespace: ns, labelName: name})
-	resolveErrors.DeletePartialMatch(map[string]string{labelNamespace: ns, labelName: name})
+func forgetMetrics(kind, ns, name string) {
+	m := map[string]string{labelKind: kind, labelNamespace: ns, labelName: name}
+	releasesGauge.DeletePartialMatch(m)
+	slicesGauge.DeletePartialMatch(m)
+	resolveErrors.DeletePartialMatch(m)
 }

@@ -1,5 +1,8 @@
-# Users edit ReleaseSources through the built-in edit role. ReleaseSlice is
-# never user-writable, so it is deliberately absent here.
+# Users edit OCIReleaseSources (and the deprecated ReleaseSources) through the
+# built-in edit role. ReleaseSlice is never user-writable, so it is deliberately
+# absent here. HTTPReleaseSource is NOT aggregated: it makes the controller fetch
+# a URL of the author's choosing, so granting it is a decision. See
+# release_http_source_editor_role.yaml.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -9,8 +12,8 @@ metadata:
     rbac.authorization.k8s.io/aggregate-to-edit: "true"
 rules:
 - apiGroups: ["kuberik.com"]
-  resources: ["releasesources"]
+  resources: ["releasesources", "ocireleasesources"]
   verbs: ["create", "update", "patch", "delete"]
 - apiGroups: ["kuberik.com"]
-  resources: ["releasesources/status"]
+  resources: ["releasesources/status", "ocireleasesources/status"]
   verbs: ["get"]

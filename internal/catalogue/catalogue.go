@@ -95,6 +95,17 @@ type Config struct {
 	// A walk tag whose failure would be its MaxAttempts-th is excluded (see
 	// Result.Unresolvable) so the walk can finish. Nil means never.
 	Attempts func(tag string) int
+	// CarriedFirstSeen holds firstSeen values of an earlier catalogue of the
+	// same source (a rebuild, or a renamed ReleaseSource's slices). A tag in it
+	// is admitted with that firstSeen instead of Now, so cooldown clocks and
+	// "when did we first see this" survive the rebuild. Tags not in it are new:
+	// firstSeen is Now.
+	CarriedFirstSeen map[string]time.Time
+	// Required are tags a Rollout currently runs. Once the walk is complete,
+	// a listed required tag that is below the whole catalogue is admitted even
+	// when it lies outside the retention window or fails the created rule, so a
+	// rebuilt catalogue never lacks the tag a Rollout stands on.
+	Required map[string]bool
 }
 
 // MaxAttempts is the number of transient resolve failures after which a
@@ -166,6 +177,87 @@ func hasCreated(r v1alpha1.Release) bool {
 
 // Admit decides one sync's admissions. refs is the whole listing.
 func Admit(st State, refs []source.Ref, cfg Config) Result {
+	res := admit(st, refs, cfg)
+	admitRequired(st, refs, cfg, &res)
+	return res
+}
+
+// admitRequired admits the required tags the walk left out. It only runs when
+// the backfill is complete (an early admission would make the walk skip the
+// tags between), and only for tags that rank below everything in the
+// catalogue, so sequence order stays policy order.
+func admitRequired(st State, refs []source.Ref, cfg Config, res *Result) {
+	if len(cfg.Required) == 0 || !res.BackfillComplete {
+		return
+	}
+	have := map[string]bool{}
+	var lowest *v1alpha1.Release
+	consider := func(r v1alpha1.Release) {
+		have[r.Tag] = true
+		if lowest == nil || r.Sequence < lowest.Sequence {
+			c := r
+			lowest = &c
+		}
+	}
+	for _, c := range st.Catalogue {
+		consider(c)
+	}
+	for _, a := range res.Admitted {
+		consider(a)
+	}
+	var cands []source.Ref
+	for _, ref := range refs {
+		if cfg.Required[ref.Tag] && !have[ref.Tag] && (lowest == nil || lt(cfg.Less, stub(ref), *lowest)) {
+			cands = append(cands, ref)
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return lt(cfg.Less, stub(cands[j]), stub(cands[i])) }) // newest first
+	next := SequenceOrigin
+	if lowest != nil {
+		next = lowest.Sequence - 1
+	}
+	budget := cfg.Budget
+	if budget == 0 {
+		budget = 1 << 30
+	} else if budget < 0 {
+		budget = 0
+	}
+	for i, ref := range cands {
+		if ref.Partial == nil && res.Resolves >= budget {
+			res.Leftover += len(cands) - i
+			res.BackfillComplete = false
+			return
+		}
+		out := cfg.Resolve(ref)
+		if ref.Partial == nil {
+			res.Resolves++
+		}
+		rel := out.Release
+		rel.Tag = ref.Tag
+		if rel.FirstSeen.IsZero() {
+			if t, ok := cfg.CarriedFirstSeen[ref.Tag]; ok && !t.IsZero() {
+				rel.FirstSeen = metav1.NewTime(t)
+			} else {
+				rel.FirstSeen = metav1.NewTime(cfg.Now)
+			}
+		}
+		if out.Rejected != "" {
+			rel.MetadataUnresolved, rel.Requires, rel.Created = true, nil, metav1.Time{}
+			rel.Metadata = map[string]string{RejectedKey: out.Rejected}
+			res.Rejections = append(res.Rejections, Rejection{rel.Tag, out.Rejected})
+		} else if rel.MetadataUnresolved {
+			res.Transient = append(res.Transient, rel.Tag)
+		}
+		if rel.Created.IsZero() {
+			rel.Created, rel.CreatedObserved = rel.FirstSeen, true
+		}
+		rel.Sequence = next
+		next--
+		res.Admitted = append(res.Admitted, rel)
+	}
+}
+
+func admit(st State, refs []source.Ref, cfg Config) Result {
 	var res Result
 	cat := st.Catalogue
 	inCat := make(map[string]struct{}, len(cat))
@@ -212,11 +304,17 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 	// resolve calls the source and normalises the release; it records nothing.
 	resolve := func(ref source.Ref) (v1alpha1.Release, string) {
 		out := cfg.Resolve(ref)
-		res.Resolves++
+		if ref.Partial == nil { // a listing that carries the full release costs nothing to "resolve"
+			res.Resolves++
+		}
 		rel := out.Release
 		rel.Tag = ref.Tag
 		if rel.FirstSeen.IsZero() {
-			rel.FirstSeen = metav1.NewTime(cfg.Now)
+			if t, ok := cfg.CarriedFirstSeen[ref.Tag]; ok && !t.IsZero() {
+				rel.FirstSeen = metav1.NewTime(t)
+			} else {
+				rel.FirstSeen = metav1.NewTime(cfg.Now)
+			}
 		}
 		if out.Rejected != "" {
 			rel.MetadataUnresolved = true
@@ -244,7 +342,7 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 	if max != nil {
 		next := max.Sequence + 1
 		for i, ref := range ahead {
-			if res.Resolves >= budget {
+			if ref.Partial == nil && res.Resolves >= budget {
 				res.Leftover += len(ahead) - i
 				break
 			}
@@ -313,7 +411,7 @@ func Admit(st State, refs []source.Ref, cfg Config) Result {
 	done := true
 	for i := start; i < len(below); i++ {
 		ref := below[i]
-		if res.Resolves >= budget {
+		if ref.Partial == nil && res.Resolves >= budget {
 			res.Leftover += len(below) - i
 			done = false
 			break
