@@ -5,6 +5,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -86,6 +87,42 @@ type ArtifactProvider interface {
 	Artifact(ctx context.Context, newest Release) (*v1alpha1.ArtifactMetadata, error)
 }
 
+// Failure is an error that carries the condition reason the reconciler should
+// report: SourceReachable=False, reason Reason, with this error's message.
+// Errors that are not a Failure read as reason Unreachable.
+type Failure struct {
+	Reason string
+	Err    error
+}
+
+func (f *Failure) Error() string { return f.Err.Error() }
+func (f *Failure) Unwrap() error { return f.Err }
+
+// Fail wraps err with the reason to report.
+func Fail(reason string, err error) error { return &Failure{Reason: reason, Err: err} }
+
+// UnreachableReason is the reason of every failure that is not a Failure.
+const UnreachableReason = "Unreachable"
+
+// ReasonOf returns the reason a Discover error is reported under.
+func ReasonOf(err error) string {
+	var f *Failure
+	if errors.As(err, &f) && f.Reason != "" {
+		return f.Reason
+	}
+	return UnreachableReason
+}
+
+// ErrBusy is returned by Discover when the source has no free fetch slot. It is
+// not a failure of the source: the reconciler requeues shortly and touches no
+// status.
+var ErrBusy = errors.New("no free fetch slot")
+
+// ObjectFactory builds a Source from any source kind. The OCIReleaseSource and
+// HTTPReleaseSource reconcilers use it; the deprecated ReleaseSource keeps
+// Factory.
+type ObjectFactory func(ctx context.Context, c client.Reader, obj v1alpha1.ReleaseSourceObject) (Source, error)
+
 // Factory builds a Source from a ReleaseSource; it reads secrets and
 // referenced objects through the given namespace-scoped client.
 type Factory func(ctx context.Context, c client.Reader, rs *v1alpha1.ReleaseSource) (Source, error)
@@ -114,6 +151,33 @@ func Lookup(kind string) (Factory, error) {
 	mu.RLock()
 	defer mu.RUnlock()
 	f, ok := factories[kind]
+	if !ok {
+		return nil, fmt.Errorf("source: no factory registered for kind %q", kind)
+	}
+	return f, nil
+}
+
+var objectFactories = map[string]ObjectFactory{}
+
+// RegisterObject adds the factory of a source kind (the Kubernetes kind name,
+// e.g. "HTTPReleaseSource"). It panics on a duplicate or nil factory.
+func RegisterObject(kind string, f ObjectFactory) {
+	mu.Lock()
+	defer mu.Unlock()
+	if f == nil {
+		panic("source: RegisterObject factory is nil for " + kind)
+	}
+	if _, dup := objectFactories[kind]; dup {
+		panic("source: RegisterObject called twice for " + kind)
+	}
+	objectFactories[kind] = f
+}
+
+// LookupObject returns the factory registered for a Kubernetes kind name.
+func LookupObject(kind string) (ObjectFactory, error) {
+	mu.RLock()
+	defer mu.RUnlock()
+	f, ok := objectFactories[kind]
 	if !ok {
 		return nil, fmt.Errorf("source: no factory registered for kind %q", kind)
 	}

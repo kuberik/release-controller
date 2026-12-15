@@ -454,3 +454,50 @@ func TestBackfillRunMinKeepsTheOldestCreation(t *testing.T) {
 		t.Fatalf("admitted %v, want %v (t028 was created after t030, so it is a backport)", got, want)
 	}
 }
+
+// A listing that carries the full release (Partial) costs no resolve budget.
+func TestPartialRefsSkipTheBudget(t *testing.T) {
+	r := newReg(40)
+	refs := make([]source.Ref, 0, len(r.refs()))
+	for _, ref := range r.refs() {
+		rel := source.Release{Tag: ref.Tag, Created: metav1.NewTime(r.created[ref.Tag])}
+		refs = append(refs, source.Ref{Tag: ref.Tag, Partial: &rel})
+	}
+	cfg := Config{
+		Less:     func(a, b source.Release) bool { return a.Tag < b.Tag },
+		Resolve:  func(ref source.Ref) Resolved { return Resolved{Release: *ref.Partial} },
+		Budget:   3,
+		Days:     0,
+		MinCount: 1,
+		Now:      day0.Add(100 * 24 * time.Hour),
+	}
+	res := Admit(State{}, refs, cfg)
+	if len(res.Admitted) != 40 || res.Leftover != 0 || res.Resolves != 0 || !res.BackfillComplete {
+		t.Fatalf("admitted %d leftover %d resolves %d complete %v", len(res.Admitted), res.Leftover, res.Resolves, res.BackfillComplete)
+	}
+	// without Partial the same budget stops after 3
+	res = Admit(State{}, r.refs(), Config{Less: cfg.Less, Resolve: r.resolve, Budget: 3, MinCount: 1, Now: cfg.Now})
+	if len(res.Admitted) != 3 || res.Leftover != 37 {
+		t.Fatalf("stub refs: admitted %d leftover %d", len(res.Admitted), res.Leftover)
+	}
+}
+
+func TestCarriedFirstSeen(t *testing.T) {
+	r := newReg(3)
+	carried := day0.Add(-48 * time.Hour)
+	now := day0.Add(100 * 24 * time.Hour)
+	res := Admit(State{}, r.refs(), Config{
+		Less: func(a, b source.Release) bool { return a.Tag < b.Tag }, Resolve: r.resolve, MinCount: 1, Now: now,
+		CarriedFirstSeen: map[string]time.Time{tag(1): carried, tag(3): carried},
+	})
+	got := map[string]time.Time{}
+	for _, a := range res.Admitted {
+		got[a.Tag] = a.FirstSeen.Time
+	}
+	if !got[tag(1)].Equal(carried) || !got[tag(3)].Equal(carried) {
+		t.Fatalf("carried tags lost their firstSeen: %v", got)
+	}
+	if !got[tag(2)].Equal(now) {
+		t.Fatalf("a tag that was not carried starts now: %v", got[tag(2)])
+	}
+}
