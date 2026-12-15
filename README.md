@@ -10,11 +10,50 @@ Design: `internal/design/release-controller.md` (§9 migration, §10 RBAC, §11 
 
 | Kind | Short | Who writes it | Purpose |
 |---|---|---|---|
-| `ReleaseSource` | `relsrc` | users (one per image, in the Rollout's namespace) | Where releases come from (`spec.oci`: an `imagePolicyRef`, or `image` + `secretRef` + `filterTags` + `policy`) and `spec.retention` (`days`, default 7; `minCount`, default 30). |
+| `OCIReleaseSource` | `ocirelsrc` | users (one per image, in the Rollout's namespace) | Tags of an OCI repository: an `imagePolicyRef`, or `image` + `secretRef` + `filterTags` + `policy`; `interval` (default 1m, min 10s) and `retention` (`days`, default 7; `minCount`, default 30). |
+| `HTTPReleaseSource` | `httprelsrc` | users | Releases from one JSON document: `url`, `secretRef`/`certSecretRef`, `timeout`, a CEL `releases` expression over `body`, and a `policy`; `interval` (default 1h, min 5m). See "HTTPReleaseSource" below. |
+| `ReleaseSource` | `relsrc` | users | **Deprecated**, replaced by `OCIReleaseSource` (its `spec.oci` fields moved to `spec`). Still reconciled for one release, with a `Deprecated` condition; it has no `http` member. |
 | `ReleaseSlice` | | release-controller only | A sealed or open chunk of the catalogue. Never user-writable. |
 
-A policy is required: `spec.oci.policy` with `image` (a Flux ImagePolicy always
-carries one, so `imagePolicyRef` needs nothing extra).
+A policy is required: `spec.policy` with `image` (a Flux ImagePolicy always
+carries one, so `imagePolicyRef` needs nothing extra). Every source kind publishes the
+same `status` (`Ready`, `newest`, `count`, `backfillComplete`, `artifact`) and its
+ReleaseSlices, labelled `kuberik.com/release-source` (the name) and
+`kuberik.com/release-source-kind` (the kind). Slices are named `<name>-o00000`
+(OCIReleaseSource) and `<name>-h00000` (HTTPReleaseSource); the deprecated
+ReleaseSource keeps `<name>-00000` and no kind label.
+
+### HTTPReleaseSource
+
+```yaml
+apiVersion: kuberik.com/v1alpha1
+kind: HTTPReleaseSource
+metadata: {name: eks, namespace: platform}
+spec:
+  url: https://endoflife.date/api/v1/products/amazon-eks
+  interval: 6h
+  releases: |
+    body.result.releases
+      .filter(r, r.name.matches('^1\\.[0-9]+$'))
+      .map(r, {"tag": r.name, "version": r.name + ".0", "created": r.releaseDate})
+  policy: {semver: {range: ">=1.30.0"}}
+```
+
+The expression returns a list of objects with the keys `tag` (required), `version`,
+`created` (RFC 3339 or `YYYY-MM-DD`), `url`, `revision`, `requires`, `rollbackBarrier`
+(stored as the rollback-barrier metadata key) and `metadata`. Unknown keys, wrong
+types, duplicate tags and values over the ReleaseSlice bounds fail the whole sync. The
+feed is fetched with `If-None-Match`; without an ETag, an unchanged body (SHA-256 in
+`status.cursor`) skips evaluation. A failure that comes from the feed (it is down, too
+large, no longer fits the expression) keeps the last catalogue (`Ready=True`, reason
+`Stale`, the real reason in the message) for 3 x interval; an expression that does not
+compile is `Ready=False`, `ConfigInvalid`.
+
+Addresses are checked when the connection is made, on every redirect (with `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY` set, the proxy is used and the target host is resolved and checked before each request and redirect instead). **Through a proxy the address rules are best-effort**: the proxy does its own DNS, so a host whose DNS answer changes between our lookup and the proxy's is not covered, and the proxy must enforce its own egress policy: loopback,
+link-local, cloud metadata, RFC 1918, CGNAT, ULA, NAT64, multicast and broadcast are
+refused. `--http-allowed-cidrs` opens internal ranges, never loopback, link-local or
+the metadata addresses. `Authorization` is dropped on a redirect to another host and a
+redirect from https to http is refused.
 
 ## How releases are admitted and ordered
 
@@ -45,7 +84,7 @@ is policy order, numbers are never reused or renumbered, so sealed slices stay s
   of the referenced ImageRepository) rebuilds too, after the new config lists
   successfully.
 
-There is no automatic materialisation: you create one `ReleaseSource` per image and
+There is no automatic materialisation: you create one `OCIReleaseSource` per image and
 set `spec.releaseSourceRef` on each Rollout yourself.
 
 ## Flags
@@ -55,7 +94,11 @@ set `spec.releaseSourceRef` on each Rollout yourself.
 | `--max-releases-per-slice` | 100 | 1-1000 |
 | `--max-slice-bytes` | 262144 | byte valve beside the count cap |
 | `--max-resolves-per-sync` | 50 | |
-| `--concurrent` | 4 | concurrent ReleaseSource reconciles |
+| `--concurrent` | 4 | concurrent reconciles of each source kind (each kind has its own workers) |
+| `--http-max-response-bytes` | 4194304 | HTTPReleaseSource: largest response body read, after decompression |
+| `--http-cel-cost-limit` | 1000000 | HTTPReleaseSource: CEL cost limit of one evaluation (a 1 s deadline also applies) |
+| `--http-max-concurrent-fetches` | 2 | HTTPReleaseSource: fetches in flight at once |
+| `--http-allowed-cidrs` | | HTTPReleaseSource: comma-separated internal ranges feeds may live in |
 | `--leader-elect` | true | |
 | `--health-probe-bind-address` | `:8081` | |
 | `--metrics-bind-address`, `--metrics-secure` | `0`, true | |
@@ -74,10 +117,24 @@ service accounts (all in `kuberik-system`):
 bin/kustomize build config/readers | kubectl apply -f -
 ```
 
-RBAC: the controller has full access to `releasesources`, `releasesources/status` and
-`releaseslices`, read on secrets, ImagePolicies and ImageRepositories, events and
+RBAC: the controller has full access to `releasesources`, `ocireleasesources`,
+`httpreleasesources` (and their `/status`) and `releaseslices`, read on secrets, ImagePolicies and ImageRepositories, events and
 leases. `release-controller-reader` (get/list/watch on both kinds) is aggregated into
-`view`; `release-controller-source-editor` is aggregated into `edit`.
+`view`; `release-controller-source-editor` (OCIReleaseSource and the deprecated ReleaseSource) is aggregated into `edit`.
+
+`HTTPReleaseSource` is deliberately **not** in `edit`: it makes the controller fetch a URL of the author's choosing. Viewing is aggregated into `view`; writing is the ClusterRole `release-controller-http-source-editor`, which an admin binds where it is wanted:
+
+```sh
+kubectl -n platform create rolebinding eks-feeds \
+  --clusterrole=release-controller-http-source-editor --user=alice
+```
+
+The controller also needs `get`, `list` and `watch` on `rollouts.kuberik.com` (to keep the tags Rollouts run, `status.history[0]` and `[1]`, in the catalogue). Without it, or without the Rollout CRD, sources keep syncing without that protection and a `RolloutsUnreadable` Warning Event says so once; the Rollout watch starts as soon as Rollouts can be listed.
+
+## Upgrading
+
+- **Metrics label.** The `kind` label of `release_controller_releases`, `release_controller_slices`, `release_controller_resolve_errors_total` and `release_controller_sync_duration_seconds` used to be `oci`; it is now the Kubernetes kind (`ReleaseSource`, `OCIReleaseSource`, `HTTPReleaseSource`). Update dashboards and alerts that select `kind="oci"`.
+- **Names.** `OCIReleaseSource` and `HTTPReleaseSource` names are limited to 63 characters (the name is the value of the `kuberik.com/release-source` label); the deprecated `ReleaseSource` keeps its limit.
 
 ## Manual upgrade step
 

@@ -4,6 +4,8 @@
 resources:
 - bases/kuberik.com_releasesources.yaml
 - bases/kuberik.com_releaseslices.yaml
+- bases/kuberik.com_ocireleasesources.yaml
+- bases/kuberik.com_httpreleasesources.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

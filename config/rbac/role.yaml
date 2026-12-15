@@ -31,6 +31,8 @@ rules:
 - apiGroups:
   - kuberik.com
   resources:
+  - httpreleasesources
+  - ocireleasesources
   - releaseslices
   - releasesources
   verbs:
@@ -44,14 +46,26 @@ rules:
 - apiGroups:
   - kuberik.com
   resources:
+  - httpreleasesources/finalizers
+  - ocireleasesources/finalizers
   - releasesources/finalizers
   verbs:
   - update
 - apiGroups:
   - kuberik.com
   resources:
+  - httpreleasesources/status
+  - ocireleasesources/status
   - releasesources/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - kuberik.com
+  resources:
+  - rollouts
+  verbs:
+  - get
+  - list
+  - watch

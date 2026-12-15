@@ -1,0 +1,15 @@
+apiVersion: kuberik.com/v1alpha1
+kind: OCIReleaseSource
+metadata:
+  labels:
+    app.kubernetes.io/name: release-controller
+    app.kubernetes.io/managed-by: kustomize
+  name: ocireleasesource-sample
+spec:
+  image: ghcr.io/example/app
+  filterTags:
+    pattern: '^main-(?P<ts>[0-9]+)-[a-f0-9]+$'
+    extract: '$ts'
+  policy:
+    numerical:
+      order: asc

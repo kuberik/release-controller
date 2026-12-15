@@ -1,0 +1,19 @@
+# Write access to HTTPReleaseSources. Not aggregated to the built-in edit role:
+# an HTTPReleaseSource makes release-controller fetch a URL the author chooses
+# (the address rules and --http-allowed-cidrs limit where). Bind it, in the
+# namespaces that need it:
+#   kubectl -n platform create rolebinding eks-feeds \
+#     --clusterrole=release-controller-http-source-editor --user=alice
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: http-source-editor
+  labels:
+    app.kubernetes.io/name: release-controller
+rules:
+- apiGroups: ["kuberik.com"]
+  resources: ["httpreleasesources"]
+  verbs: ["create", "update", "patch", "delete"]
+- apiGroups: ["kuberik.com"]
+  resources: ["httpreleasesources/status"]
+  verbs: ["get"]
