@@ -151,3 +151,18 @@ func TestCloudProviderKeychain(t *testing.T) {
 		t.Fatal("ImageRepository provider aws must give a cloud keychain")
 	}
 }
+
+// An OCIReleaseSource carries provider and serviceAccountName to the source.
+func TestOCIReleaseSourceCloudProvider(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(authScheme()).Build()
+	obj := &v1alpha1.OCIReleaseSource{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "api"},
+		Spec: v1alpha1.OCIReleaseSourceSpec{Image: "123456789012.dkr.ecr.eu-west-1.amazonaws.com/app", Provider: "aws",
+			Policy: &v1alpha1.OrderPolicy{Alphabetical: &v1alpha1.AlphabeticalPolicy{}}}}
+	cfg, err := resolveSpec(context.Background(), c, obj.Namespace, obj.Name, obj.Spec.OCISource())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Keychain.(*cloudKeychain); !ok {
+		t.Fatalf("OCIReleaseSource provider aws must give a cloud keychain, got %T", cfg.Keychain)
+	}
+}
