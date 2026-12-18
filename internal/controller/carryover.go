@@ -88,7 +88,7 @@ func (r *ReleaseSourceReconciler) saveCarryOver(ctx context.Context, rs *kuberik
 	for _, s := range old {
 		for _, rel := range s.Releases {
 			if _, ok := carry[rel.Tag]; !ok {
-				carry[rel.Tag] = cat.Carried{FirstSeen: rel.FirstSeen.Time.UTC(), Preexisting: rel.Preexisting}
+				carry[rel.Tag] = cat.Carried{FirstSeen: rel.FirstSeen.UTC(), Preexisting: rel.Preexisting}
 			}
 		}
 	}
