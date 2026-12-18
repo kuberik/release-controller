@@ -81,6 +81,8 @@ type Retention struct {
 // +kubebuilder:validation:XValidation:rule="has(self.image) != has(self.imagePolicyRef)",message="exactly one of image or imagePolicyRef must be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.image) || has(self.policy)",message="policy is required when image is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.imagePolicyRef) || (!has(self.policy) && !has(self.filterTags))",message="policy and filterTags come from the ImagePolicy and must not be set with imagePolicyRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.imagePolicyRef) || (!has(self.provider) && !has(self.serviceAccountName))",message="provider and serviceAccountName come from the ImageRepository and must not be set with imagePolicyRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.secretRef) || !has(self.provider) || self.provider == 'generic'",message="use either secretRef (static credentials) or a cloud provider, not both"
 type OCISource struct {
 	// Image is the repository, e.g. ghcr.io/org/app.
 	// +kubebuilder:validation:MaxLength=512
@@ -89,6 +91,24 @@ type OCISource struct {
 	// SecretRef names a kubernetes.io/dockerconfigjson Secret.
 	// +optional
 	SecretRef *corev1.LocalObjectReference `json:"secretRef,omitempty"`
+	// Provider selects how the controller logs in to the registry, as in a Flux
+	// ImageRepository: generic (default) uses secretRef or the imagePullSecrets
+	// of serviceAccountName; aws, azure or gcp get a short-lived registry token
+	// through the cloud's workload identity only: of serviceAccountName when
+	// set, else of the controller itself. A cloud provider cannot be combined
+	// with secretRef.
+	// +kubebuilder:validation:Enum=generic;aws;azure;gcp
+	// +optional
+	Provider string `json:"provider,omitempty"`
+	// ServiceAccountName is a ServiceAccount in the ReleaseSource's namespace.
+	// With a cloud provider the controller requests a token for it and
+	// exchanges it for registry credentials of the cloud identity the
+	// ServiceAccount is bound to (e.g. its eks.amazonaws.com/role-arn
+	// annotation on EKS); the ServiceAccount runs no pods. With the generic
+	// provider its imagePullSecrets are used, as in Flux.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 	// Insecure allows plain HTTP registries.
 	// +optional
 	Insecure bool `json:"insecure,omitempty"`
@@ -100,9 +120,10 @@ type OCISource struct {
 	// ImagePolicy carries it).
 	// +optional
 	Policy *OrderPolicy `json:"policy,omitempty"`
-	// ImagePolicyRef reads image, secretRef, filterTags and policy from an
-	// existing Flux ImagePolicy and its ImageRepository (spec only); policy
-	// and filterTags must not be set with it.
+	// ImagePolicyRef reads image, secretRef, provider, serviceAccountName,
+	// filterTags and policy from an existing Flux ImagePolicy and its
+	// ImageRepository (spec only); policy, filterTags, provider and
+	// serviceAccountName must not be set with it.
 	// +optional
 	ImagePolicyRef *corev1.LocalObjectReference `json:"imagePolicyRef,omitempty"`
 }

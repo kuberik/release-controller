@@ -25,6 +25,8 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"github.com/fluxcd/pkg/auth"
+	"github.com/fluxcd/pkg/cache"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -109,6 +111,13 @@ func main() {
 	flag.StringVar(&httpAllowedCIDRs, "http-allowed-cidrs", "",
 		"HTTPReleaseSource: comma-separated CIDRs of internal ranges feeds may live in. "+
 			"Private ranges are refused otherwise; loopback, link-local and cloud metadata addresses are never allowed.")
+	var tokenCacheSize int
+	var defaultServiceAccount string
+	flag.StringVar(&defaultServiceAccount, "default-service-account", "",
+		"Multi-tenant lockdown, as in Flux: a ReleaseSource with a cloud provider and no serviceAccountName logs in as "+
+			"this ServiceAccount of its own namespace instead of as the controller.")
+	flag.IntVar(&tokenCacheSize, "token-cache-max-size", 100,
+		"Registry tokens of cloud providers (provider on an OCIReleaseSource) kept until they expire. 0 disables the cache.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -230,6 +239,25 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
+	}
+
+	// Cloud registry logins as a ReleaseSource's serviceAccountName request
+	// tokens for it; an uncached client so no ServiceAccount informer starts.
+	authClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
+	if err != nil {
+		setupLog.Error(err, "unable to create workload identity client")
+		os.Exit(1)
+	}
+	var tokens *cache.TokenCache
+	if tokenCacheSize > 0 {
+		if tokens, err = cache.NewTokenCache(tokenCacheSize); err != nil {
+			setupLog.Error(err, "unable to create token cache")
+			os.Exit(1)
+		}
+	}
+	oci.EnableWorkloadIdentity(authClient, tokens)
+	if defaultServiceAccount != "" {
+		auth.SetDefaultServiceAccount(defaultServiceAccount)
 	}
 
 	core := &controller.ReleaseSourceReconciler{
