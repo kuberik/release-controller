@@ -28,15 +28,6 @@ func (k *dockerConfigKeychain) Resolve(resource authn.Resource) (authn.Authentic
 	return authn.Anonymous, nil
 }
 
-// keychainFromSecret mirrors getImageRepositoryAuthentication: .dockerconfigjson
-// from the secret if present, else authn.DefaultKeychain.
-func keychainFromSecret(secret *corev1.Secret) (authn.Keychain, error) {
-	if secret != nil {
-		return keychainFromSecrets([]corev1.Secret{*secret})
-	}
-	return authn.DefaultKeychain, nil
-}
-
 // keychainFromSecrets reads the .dockerconfigjson of each secret; the first
 // secret with credentials for a registry wins. Secrets without the key are
 // skipped; with none left it is authn.DefaultKeychain.
