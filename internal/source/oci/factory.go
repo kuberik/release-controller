@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	imagev1 "github.com/fluxcd/image-reflector-controller/api/v1"
+	"github.com/google/go-containerregistry/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -47,7 +48,7 @@ func ObjectFactory(ctx context.Context, c client.Reader, obj v1alpha1.ReleaseSou
 	case *v1alpha1.ReleaseSource:
 		spec = o.Spec.OCI
 	}
-	cfg, err := resolveSpec(ctx, c, obj.GetNamespace(), spec)
+	cfg, err := resolveSpec(ctx, c, obj.GetNamespace(), obj.GetName(), spec)
 	if err != nil {
 		return nil, err
 	}
@@ -56,15 +57,15 @@ func ObjectFactory(ctx context.Context, c client.Reader, obj v1alpha1.ReleaseSou
 
 // ResolveConfig turns spec.oci into a Config, following imagePolicyRef.
 func ResolveConfig(ctx context.Context, c client.Reader, rs *v1alpha1.ReleaseSource) (Config, error) {
-	return resolveSpec(ctx, c, rs.Namespace, rs.Spec.OCI)
+	return resolveSpec(ctx, c, rs.Namespace, rs.Name, rs.Spec.OCI)
 }
 
-func resolveSpec(ctx context.Context, c client.Reader, ns string, spec *v1alpha1.OCISource) (Config, error) {
+func resolveSpec(ctx context.Context, c client.Reader, ns, name string, spec *v1alpha1.OCISource) (Config, error) {
 	if spec == nil {
 		return Config{}, errors.New("oci: spec.oci is not set")
 	}
 	var cfg Config
-	var secretName string
+	var secretName, provider, serviceAccountName string
 
 	if spec.ImagePolicyRef != nil {
 		var pol imagev1.ImagePolicy
@@ -85,6 +86,7 @@ func resolveSpec(ctx context.Context, c client.Reader, ns string, spec *v1alpha1
 		if repo.Spec.SecretRef != nil {
 			secretName = repo.Spec.SecretRef.Name
 		}
+		provider, serviceAccountName = repo.Spec.Provider, repo.Spec.ServiceAccountName
 		if pol.Spec.FilterTags != nil {
 			cfg.FilterTags = &v1alpha1.TagFilter{Pattern: pol.Spec.FilterTags.Pattern, Extract: pol.Spec.FilterTags.Extract}
 		}
@@ -97,21 +99,56 @@ func resolveSpec(ctx context.Context, c client.Reader, ns string, spec *v1alpha1
 		if spec.SecretRef != nil {
 			secretName = spec.SecretRef.Name
 		}
+		provider, serviceAccountName = spec.Provider, spec.ServiceAccountName
 	}
 
-	var secret *corev1.Secret
-	if secretName != "" {
-		secret = &corev1.Secret{}
-		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: secretName}, secret); err != nil {
+	// As in Flux image-reflector-controller: a cloud provider logs in through
+	// the cloud only (secretRef and imagePullSecrets are not read); otherwise
+	// secretRef, then the ServiceAccount's imagePullSecrets.
+	var secrets []corev1.Secret
+	if secretName != "" && !isCloudProvider(provider) {
+		var secret corev1.Secret
+		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: secretName}, &secret); err != nil {
 			return Config{}, fmt.Errorf("failed to get secret: %w", err)
 		}
+		secrets = append(secrets, secret)
 	}
-	kc, err := keychainFromSecret(secret)
+	if serviceAccountName != "" && !isCloudProvider(provider) {
+		pulls, err := imagePullSecrets(ctx, c, ns, serviceAccountName)
+		if err != nil {
+			return Config{}, err
+		}
+		secrets = append(secrets, pulls...)
+	}
+	var kc authn.Keychain
+	var err error
+	if isCloudProvider(provider) {
+		kc, err = newCloudKeychain(ctx, provider, cfg.Image, cfg.Insecure, ns, name, serviceAccountName)
+	} else {
+		kc, err = keychainFromSecrets(secrets)
+	}
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.Keychain = kc
 	return cfg, nil
+}
+
+// imagePullSecrets reads the imagePullSecrets of a ServiceAccount.
+func imagePullSecrets(ctx context.Context, c client.Reader, ns, name string) ([]corev1.Secret, error) {
+	var sa corev1.ServiceAccount
+	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &sa); err != nil {
+		return nil, fmt.Errorf("failed to get ServiceAccount: %w", err)
+	}
+	var out []corev1.Secret
+	for _, ref := range sa.ImagePullSecrets {
+		var secret corev1.Secret
+		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: ref.Name}, &secret); err != nil {
+			return nil, fmt.Errorf("failed to get imagePullSecret %s of ServiceAccount %s: %w", ref.Name, name, err)
+		}
+		out = append(out, secret)
+	}
+	return out, nil
 }
 
 func convertPolicy(p imagev1.ImagePolicyChoice) *v1alpha1.OrderPolicy {

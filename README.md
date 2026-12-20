@@ -10,7 +10,7 @@ Design: `internal/design/release-controller.md` (§9 migration, §10 RBAC, §11 
 
 | Kind | Short | Who writes it | Purpose |
 |---|---|---|---|
-| `OCIReleaseSource` | `ocirelsrc` | users (one per image, in the Rollout's namespace) | Tags of an OCI repository: an `imagePolicyRef`, or `image` + `secretRef` + `filterTags` + `policy`; `interval` (default 1m, min 10s) and `retention` (`days`, default 7; `minCount`, default 30). |
+| `OCIReleaseSource` | `ocirelsrc` | users (one per image, in the Rollout's namespace) | Tags of an OCI repository: an `imagePolicyRef`, or `image` + `secretRef` + `filterTags` + `policy`; `provider: aws\|azure\|gcp` with optional `serviceAccountName` logs in through cloud workload identity, as on a Flux ImageRepository; `interval` (default 1m, min 10s) and `retention` (`days`, default 7; `minCount`, default 30). |
 | `HTTPReleaseSource` | `httprelsrc` | users | Releases from one JSON document: `url`, `secretRef`/`certSecretRef`, `timeout`, a CEL `releases` expression over `body`, and a `policy`; `interval` (default 1h, min 5m). See "HTTPReleaseSource" below. |
 | `ReleaseSource` | `relsrc` | users | **Deprecated**, replaced by `OCIReleaseSource` (its `spec.oci` fields moved to `spec`). Still reconciled for one release, with a `Deprecated` condition; it has no `http` member. |
 | `ReleaseSlice` | | release-controller only | A sealed or open chunk of the catalogue. Never user-writable. |

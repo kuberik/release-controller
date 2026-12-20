@@ -125,6 +125,18 @@ var _ = Describe("CRD validation", func() {
 			Expect(mk("s-ref-plain", &v1alpha1.OCISource{ImagePolicyRef: ref, Insecure: true})).To(Succeed())
 		})
 
+		It("takes either secretRef or a cloud provider, and no credentials with imagePolicyRef", func() {
+			sec := &corev1.LocalObjectReference{Name: "creds"}
+			Expect(mk("s-aws-sa", &v1alpha1.OCISource{Image: "a/b", Policy: alpha, Provider: "aws", ServiceAccountName: "app"})).To(Succeed())
+			Expect(mk("s-aws", &v1alpha1.OCISource{Image: "a/b", Policy: alpha, Provider: "aws"})).To(Succeed())
+			Expect(mk("s-generic-sa", &v1alpha1.OCISource{Image: "a/b", Policy: alpha, ServiceAccountName: "puller"})).To(Succeed())
+			Expect(mk("s-generic-secret", &v1alpha1.OCISource{Image: "a/b", Policy: alpha, Provider: "generic", SecretRef: sec})).To(Succeed())
+			Expect(mk("s-aws-secret", &v1alpha1.OCISource{Image: "a/b", Policy: alpha, Provider: "aws", SecretRef: sec})).NotTo(Succeed())
+			Expect(mk("s-oracle", &v1alpha1.OCISource{Image: "a/b", Policy: alpha, Provider: "oracle"})).NotTo(Succeed())
+			Expect(mk("s-ref-provider", &v1alpha1.OCISource{ImagePolicyRef: ref, Provider: "aws"})).NotTo(Succeed())
+			Expect(mk("s-ref-sa", &v1alpha1.OCISource{ImagePolicyRef: ref, ServiceAccountName: "app"})).NotTo(Succeed())
+		})
+
 		It("requires exactly one of image / imagePolicyRef", func() {
 			Expect(mk("s-neither", &v1alpha1.OCISource{})).NotTo(Succeed())
 			Expect(mk("s-both", &v1alpha1.OCISource{Image: "a/b", ImagePolicyRef: ref})).NotTo(Succeed())

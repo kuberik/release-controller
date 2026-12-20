@@ -146,6 +146,12 @@ policy: {semver: {range: ">=1.0.0"}}
 		Entry("filterTags with imagePolicyRef", "imagePolicyRef: {name: api}\nfilterTags: {pattern: x}\n", "must not be set with imagePolicyRef"),
 		Entry("interval below 10s", "image: example.com/app\npolicy: {alphabetical: {}}\ninterval: 5s\n", "interval must be at least 10s"),
 		Entry("empty policy", "image: example.com/app\npolicy: {}\n", "policy"),
+		Entry("aws with a ServiceAccount", "image: 1.dkr.ecr.eu-west-1.amazonaws.com/app\npolicy: {alphabetical: {}}\nprovider: aws\nserviceAccountName: app\n", ""),
+		Entry("generic with a ServiceAccount", "image: example.com/app\npolicy: {alphabetical: {}}\nserviceAccountName: puller\n", ""),
+		Entry("secretRef with a cloud provider", "image: example.com/app\npolicy: {alphabetical: {}}\nprovider: gcp\nsecretRef: {name: x}\n", "either secretRef"),
+		Entry("unknown provider", "image: example.com/app\npolicy: {alphabetical: {}}\nprovider: oracle\n", "provider"),
+		Entry("provider with imagePolicyRef", "imagePolicyRef: {name: api}\nprovider: aws\n", "come from the ImageRepository"),
+		Entry("serviceAccountName with imagePolicyRef", "imagePolicyRef: {name: api}\nserviceAccountName: app\n", "come from the ImageRepository"),
 	)
 
 	It("OCIReleaseSource defaults interval to 1m", func() {
